@@ -1,6 +1,5 @@
 # app.py
 from datetime import date, datetime
-from io import BytesIO
 import re
 import urllib.error
 import urllib.request
@@ -93,7 +92,7 @@ def _sanitizar_nombre_archivo(nombre: str) -> str:
     return limpio or "documento.pdf"
 
 
-def subir_pdf_storage(tabla: str, archivo_pdf, identificador: str = "") -> str:
+def subir_pdf_storage(tabla: str, archivo_pdf, identificador: str = "", sufijo_campo: str = "") -> str:
     """Sube un PDF a documentos_flota/CONDUCTORES o documentos_flota/UNIDADES y devuelve su ruta."""
     supa_url, supa_key = _get_storage_config()
     carpeta = CARPETA_STORAGE_POR_TABLA.get(tabla, tabla.upper())
@@ -104,7 +103,8 @@ def subir_pdf_storage(tabla: str, archivo_pdf, identificador: str = "") -> str:
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     id_limpio = _sanitizar_nombre_archivo(str(identificador)) if identificador else "sin_id"
-    ruta_objeto = f"{carpeta}/{id_limpio}_{stamp}_{nombre_limpio}"
+    campo_limpio = _sanitizar_nombre_archivo(sufijo_campo) if sufijo_campo else "pdf"
+    ruta_objeto = f"{carpeta}/{id_limpio}_{campo_limpio}_{stamp}_{nombre_limpio}"
 
     endpoint = f"{supa_url}/storage/v1/object/{BUCKET_STORAGE}/{ruta_objeto}"
     contenido = archivo_pdf.getvalue()
@@ -244,6 +244,10 @@ def _es_columna_obligatoria(tabla: str, col: str) -> bool:
     return col.lower() in obligs
 
 
+def _es_columna_pdf(col: str) -> bool:
+    return "pdf" in col.lower()
+
+
 def _es_columna_booleana(df: pd.DataFrame, col: str) -> bool:
     if col not in df.columns:
         return False
@@ -275,16 +279,6 @@ def _opciones_binarias_para_columna(df: pd.DataFrame, col: str, obligatorio: boo
             return ["— Sin definir —", True, False]
         return opts
 
-    return None
-
-
-def _columna_documento_pdf(df: pd.DataFrame) -> str | None:
-    for col in df.columns:
-        c = col.lower()
-        if c == "id":
-            continue
-        if any(k in c for k in ("pdf", "documento", "archivo", "doc_")):
-            return col
     return None
 
 
@@ -496,7 +490,6 @@ def app_principal():
         tabla_activa = TABLAS[seccion_activa]
         df_actual = df_conductores if tabla_activa == "conductores" else df_unidades
         carpeta_activa = CARPETA_STORAGE_POR_TABLA[tabla_activa]
-        col_pdf_bd = _columna_documento_pdf(df_actual)
 
         # 3. Tabla de la sección con edición directa
         st.markdown(f"#### 📋 Base de datos — {seccion_activa}")
@@ -540,7 +533,7 @@ def app_principal():
 
         campos_editables = [c for c in df_actual.columns if c != "id"]
 
-        # --- ALTA: solo abre al apretar el botón Alta, con validación, sin perder datos y con PDF ---
+        # --- ALTA ---
         if accion == "Alta":
             if not st.session_state["alta_habilitada"]:
                 if st.button("➕ Alta", type="primary", key=f"btn_abrir_alta_{tabla_activa}"):
@@ -565,6 +558,7 @@ def app_principal():
                 g = st.session_state["alta_gen"]
                 with st.form(f"form_alta_{tabla_activa}_{g}", clear_on_submit=False):
                     valores_nuevos = {}
+                    archivos_pdf_alta = {}
                     obligatorios_faltantes = []
                     errores_validacion = []
 
@@ -581,7 +575,16 @@ def app_principal():
                         )
                         opts_bin = _opciones_binarias_para_columna(df_actual, col, oblig)
 
-                        if opts_bin is not None:
+                        if _es_columna_pdf(col):
+                            subido = st.file_uploader(
+                                f"{col} — ⚪ (Archivo PDF opcional que podés subir a `{BUCKET_STORAGE}/{carpeta_activa}`)",
+                                type=["pdf"],
+                                key=f"alta_pdf_{tabla_activa}_{g}_{col}",
+                            )
+                            archivos_pdf_alta[col] = subido
+                            valores_nuevos[col] = None
+
+                        elif opts_bin is not None:
                             elegido = st.selectbox(
                                 label_col,
                                 options=opts_bin,
@@ -643,12 +646,6 @@ def app_principal():
                                         )
                                 valores_nuevos[col] = txt
 
-                    archivo_pdf_alta = st.file_uploader(
-                        f"Adjuntar PDF (opcional) → `{BUCKET_STORAGE}/{carpeta_activa}`",
-                        type=["pdf"],
-                        key=f"alta_pdf_{tabla_activa}_{g}",
-                    )
-
                     if st.form_submit_button("💾 Guardar alta", type="primary"):
                         if obligatorios_faltantes or errores_validacion:
                             if obligatorios_faltantes:
@@ -661,33 +658,35 @@ def app_principal():
                             st.info("No se guardó el registro y se conservaron todos los datos que cargaste.")
                         else:
                             try:
-                                if archivo_pdf_alta is not None:
-                                    ident_pdf = (
-                                        valores_nuevos.get("dni")
-                                        or valores_nuevos.get("dominio")
-                                        or valores_nuevos.get("patente")
-                                        or valores_nuevos.get("nombre")
-                                        or "registro"
-                                    )
-                                    ruta_pdf = subir_pdf_storage(tabla_activa, archivo_pdf_alta, ident_pdf)
-                                    if col_pdf_bd and col_pdf_bd in valores_nuevos:
-                                        valores_nuevos[col_pdf_bd] = ruta_pdf
-                                else:
-                                    ruta_pdf = None
+                                ident_pdf = (
+                                    valores_nuevos.get("dni")
+                                    or valores_nuevos.get("dominio")
+                                    or valores_nuevos.get("patente")
+                                    or valores_nuevos.get("nombre")
+                                    or "registro"
+                                )
+                                subidos_ok = []
+                                for col_pdf, pdf_file in archivos_pdf_alta.items():
+                                    if pdf_file is not None:
+                                        ruta_pdf = subir_pdf_storage(
+                                            tabla_activa, pdf_file, ident_pdf, col_pdf
+                                        )
+                                        valores_nuevos[col_pdf] = ruta_pdf
+                                        subidos_ok.append(f"`{col_pdf}` → `{ruta_pdf}`")
 
                                 insertar_registro(tabla_activa, valores_nuevos)
                                 st.session_state["alta_habilitada"] = False
                                 st.session_state["alta_gen"] += 1
                                 msg = f"Registro agregado en `{tabla_activa}`."
-                                if ruta_pdf:
-                                    msg += f" PDF subido a `{ruta_pdf}`."
+                                if subidos_ok:
+                                    msg += " PDFs subidos: " + ", ".join(subidos_ok) + "."
                                 st.success(msg)
                                 st.rerun()
                             except Exception as e:
                                 st.error(f"Error al guardar en Supabase: {e}")
                                 st.info("Se conservaron los datos ingresados para que puedas corregirlos.")
 
-        # --- MODIFICACIÓN: selector con datos clave + carga real + subida de PDF ---
+        # --- MODIFICACIÓN ---
         elif accion == "Modificación":
             if df_actual.empty or "id" not in df_actual.columns:
                 st.info("No hay registros disponibles para modificar.")
@@ -706,6 +705,8 @@ def app_principal():
 
                 with st.form(f"form_mod_{tabla_activa}_{id_sel}", clear_on_submit=False):
                     valores_mod = {}
+                    archivos_pdf_mod = {}
+
                     for col in campos_editables:
                         oblig = _es_columna_obligatoria(tabla_activa, col)
                         marca = "* (Obligatorio)" if oblig else "(Opcional)"
@@ -720,7 +721,24 @@ def app_principal():
                         )
                         opts_bin = _opciones_binarias_para_columna(df_actual, col, oblig)
 
-                        if opts_bin is not None:
+                        if _es_columna_pdf(col):
+                            actual_str = "" if pd.isna(actual_val) else str(actual_val).strip()
+                            if actual_str:
+                                st.caption(f"Actual en `{col}`: `{actual_str}`")
+                            subido_mod = st.file_uploader(
+                                f"{col} — (Archivo PDF opcional que podés subir a `{BUCKET_STORAGE}/{carpeta_activa}`)",
+                                type=["pdf"],
+                                key=f"mod_pdf_{tabla_activa}_{id_sel}_{col}",
+                            )
+                            borrar_pdf = st.checkbox(
+                                f"Borrar referencia en `{col}` (dejar en NULL)",
+                                value=False,
+                                key=f"mod_pdf_del_{tabla_activa}_{id_sel}_{col}",
+                            )
+                            archivos_pdf_mod[col] = (subido_mod, borrar_pdf)
+                            valores_mod[col] = None if borrar_pdf else (actual_str or None)
+
+                        elif opts_bin is not None:
                             idx_def = 0
                             if pd.notna(actual_val) and actual_val in opts_bin:
                                 idx_def = opts_bin.index(actual_val)
@@ -769,12 +787,6 @@ def app_principal():
                             ).strip()
                             valores_mod[col] = nuevo_str if nuevo_str != "" else None
 
-                    archivo_pdf_mod = st.file_uploader(
-                        f"Subir / reemplazar PDF → `{BUCKET_STORAGE}/{carpeta_activa}`",
-                        type=["pdf"],
-                        key=f"mod_pdf_{tabla_activa}_{id_sel}",
-                    )
-
                     if st.form_submit_button("✏️ Guardar modificación", type="primary"):
                         faltantes_mod = [
                             c for c in campos_editables
@@ -787,29 +799,33 @@ def app_principal():
                             )
                         else:
                             try:
-                                if archivo_pdf_mod is not None:
-                                    ident_pdf = (
-                                        valores_mod.get("dni")
-                                        or valores_mod.get("dominio")
-                                        or valores_mod.get("patente")
-                                        or f"id_{id_sel}"
-                                    )
-                                    ruta_pdf = subir_pdf_storage(tabla_activa, archivo_pdf_mod, ident_pdf)
-                                    if col_pdf_bd and col_pdf_bd in valores_mod:
-                                        valores_mod[col_pdf_bd] = ruta_pdf
-                                else:
-                                    ruta_pdf = None
+                                ident_pdf = (
+                                    valores_mod.get("dni")
+                                    or valores_mod.get("dominio")
+                                    or valores_mod.get("patente")
+                                    or f"id_{id_sel}"
+                                )
+                                subidos_ok = []
+                                for col_pdf, (pdf_file, borrar_pdf) in archivos_pdf_mod.items():
+                                    if pdf_file is not None:
+                                        ruta_pdf = subir_pdf_storage(
+                                            tabla_activa, pdf_file, ident_pdf, col_pdf
+                                        )
+                                        valores_mod[col_pdf] = ruta_pdf
+                                        subidos_ok.append(f"`{col_pdf}` → `{ruta_pdf}`")
+                                    elif borrar_pdf:
+                                        valores_mod[col_pdf] = None
 
                                 actualizar_registro(tabla_activa, id_sel, valores_mod)
                                 msg = f"Registro actualizado en `{tabla_activa}` ({etiqueta_mod_sel})."
-                                if ruta_pdf:
-                                    msg += f" PDF subido a `{ruta_pdf}`."
+                                if subidos_ok:
+                                    msg += " PDFs subidos: " + ", ".join(subidos_ok) + "."
                                 st.success(msg)
                                 st.rerun()
                             except Exception as e:
                                 st.error(f"Error al modificar: {e}")
 
-        # --- BAJA: muestra datos clave + alerta + doble confirmación ---
+        # --- BAJA ---
         elif accion == "Baja":
             if df_actual.empty or "id" not in df_actual.columns:
                 st.info("No hay registros disponibles para dar de baja.")
