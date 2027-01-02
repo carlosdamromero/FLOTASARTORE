@@ -82,7 +82,7 @@ def _obtener_url_publica(archivo_nombre: str) -> str:
 
 
 URL_LOGO = _obtener_url_publica("logo.png")
-URL_FONDO = _obtener_url_publica("fondoapp.png")
+URL_FONDO = _obtener_url_publica("fondoapp.jpeg")
 
 
 # ---------------- ESTILOS VISUALES ----------------
