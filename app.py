@@ -20,9 +20,19 @@ TABLAS = {
 }
 
 BUCKET_STORAGE = "documentos_flota"
+PDF_POR_DEFECTO = f"{BUCKET_STORAGE}/vacio.pdf"
+
 CARPETA_STORAGE_POR_TABLA = {
     "conductores": "CONDUCTORES",
     "unidades": "UNIDADES",
+}
+
+COLUMNAS_SISTEMA_OCULTAS = {
+    "id",
+    "creado_en",
+    "actualizado_en",
+    "created_at",
+    "updated_at",
 }
 
 COLUMNAS_ALERTA_POR_TABLA = {
@@ -173,7 +183,7 @@ def leer_tabla(tabla: str) -> pd.DataFrame:
 
 @st.cache_data(ttl=300, show_spinner=False)
 def obtener_esquema_columnas(tabla: str) -> dict[str, dict]:
-    """Devuelve {columna: {'max_len': int|None, 'not_null': bool, 'is_bool': bool, 'is_date': bool}}."""
+    """Devuelve {columna: {'max_len': int|None, 'not_null': bool, 'is_bool': bool, 'is_date': bool, 'has_default': bool}}."""
     with _get_conn() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
@@ -191,13 +201,15 @@ def obtener_esquema_columnas(tabla: str) -> dict[str, dict]:
     for r in rows:
         col = r["column_name"]
         dtype = str(r.get("data_type", "")).lower()
-        tiene_default_serial = bool(r.get("column_default")) and "nextval(" in str(r.get("column_default"))
+        tiene_default = bool(r.get("column_default"))
+        tiene_default_serial = tiene_default and "nextval(" in str(r.get("column_default"))
         es_not_null = (str(r.get("is_nullable", "YES")).upper() == "NO") and not tiene_default_serial
         esquema[col] = {
             "max_len": int(r["character_maximum_length"]) if r.get("character_maximum_length") is not None else None,
             "not_null": es_not_null,
             "is_bool": dtype == "boolean",
             "is_date": dtype in ("date", "timestamp without time zone", "timestamp with time zone"),
+            "has_default": tiene_default,
         }
     return esquema
 
@@ -232,12 +244,22 @@ def _preparar_valor_sql(val, col: str, esquema: dict[str, dict]):
     if val is None:
         return None
     if isinstance(val, (date, datetime)):
-        return val.date() if isinstance(val, datetime) else val
+        return val
     info = esquema.get(col, {})
     if info.get("is_date"):
         parsed = _parse_fecha(val)
         return parsed if parsed is not None else val
     return val
+
+
+def _completar_marcas_tiempo(datos: dict, esquema: dict[str, dict], es_alta: bool) -> dict:
+    ahora = datetime.now()
+    salida = dict(datos)
+    if es_alta and "creado_en" in esquema and not esquema["creado_en"].get("has_default"):
+        salida.setdefault("creado_en", ahora)
+    if "actualizado_en" in esquema:
+        salida["actualizado_en"] = ahora
+    return salida
 
 
 def poner_fecha_en_null(tabla: str, row_id, columna_fecha: str) -> None:
@@ -273,10 +295,11 @@ def insertar_registro(tabla: str, datos: dict, esquema: dict[str, dict] | None =
     if not datos:
         return
     esq = esquema or {}
-    cols = list(datos.keys())
+    payload = _completar_marcas_tiempo(datos, esq, es_alta=True)
+    cols = list(payload.keys())
     placeholders = ", ".join(["%s"] * len(cols))
     cols_sql = ", ".join([f'"{c}"' for c in cols])
-    vals = [_preparar_valor_sql(datos[c], c, esq) for c in cols]
+    vals = [_preparar_valor_sql(payload[c], c, esq) for c in cols]
 
     with _get_conn() as conn:
         with conn.cursor() as cur:
@@ -292,8 +315,9 @@ def actualizar_registro(tabla: str, row_id, datos: dict, esquema: dict[str, dict
     if not datos:
         return
     esq = esquema or {}
-    sets = ", ".join([f'"{c}" = %s' for c in datos.keys()])
-    vals = [_preparar_valor_sql(datos[c], c, esq) for c in datos.keys()] + [row_id]
+    payload = _completar_marcas_tiempo(datos, esq, es_alta=False)
+    sets = ", ".join([f'"{c}" = %s' for c in payload.keys()])
+    vals = [_preparar_valor_sql(payload[c], c, esq) for c in payload.keys()] + [row_id]
 
     with _get_conn() as conn:
         with conn.cursor() as cur:
@@ -332,7 +356,7 @@ def guardar_cambios_grilla(
         orig_row = orig_by_id.loc[rid]
         diffs = {}
         for col in edited_df.columns:
-            if col == "id":
+            if col in COLUMNAS_SISTEMA_OCULTAS:
                 continue
             v_new = None if pd.isna(row[col]) else row[col]
             v_old = None if pd.isna(orig_row[col]) else orig_row[col]
@@ -393,6 +417,8 @@ def _es_columna_fecha(df: pd.DataFrame, col: str, esquema: dict[str, dict] | Non
 
 
 def _es_columna_obligatoria(tabla: str, col: str, esquema: dict[str, dict] | None = None) -> bool:
+    if _es_columna_pdf(col):
+        return False
     obligs = {c.lower() for c in CAMPOS_OBLIGATORIOS_POR_TABLA.get(tabla, set())}
     if col.lower() in obligs:
         return True
@@ -680,18 +706,23 @@ def app_principal():
         st.markdown(f"#### 📋 Base de datos — {seccion_activa}")
         st.caption("Podés editar campos directamente en la tabla y guardar los cambios. Fechas en formato `DD/MM/YYYY`.")
 
-        disabled_cols = ["id"] if "id" in df_actual.columns else []
+        cols_visibles_grilla = [c for c in df_actual.columns if c.lower() not in COLUMNAS_SISTEMA_OCULTAS]
+        df_grilla_vista = df_actual[cols_visibles_grilla] if cols_visibles_grilla else df_actual
         df_editado = st.data_editor(
-            df_actual,
+            df_grilla_vista,
             use_container_width=True,
             hide_index=True,
-            disabled=disabled_cols,
             key=f"editor_{tabla_activa}",
         )
+        if "id" in df_actual.columns and not df_editado.empty and len(df_editado) == len(df_actual):
+            df_editado_con_id = df_editado.copy()
+            df_editado_con_id.insert(0, "id", df_actual["id"].values)
+        else:
+            df_editado_con_id = df_editado
 
         if st.button("💾 Guardar cambios de la grilla", use_container_width=True):
             try:
-                n = guardar_cambios_grilla(tabla_activa, df_actual, df_editado, esquema=esquema_col)
+                n = guardar_cambios_grilla(tabla_activa, df_actual, df_editado_con_id, esquema=esquema_col)
                 if n > 0:
                     st.success(f"Se guardaron cambios en {n} registro(s) de `{tabla_activa}`.")
                     st.rerun()
@@ -718,7 +749,9 @@ def app_principal():
         if accion != "Modificación":
             st.session_state["errores_mod_campos"] = {}
 
-        campos_editables = list(dict.fromkeys(c for c in df_actual.columns if c != "id"))
+        campos_editables = list(
+            dict.fromkeys(c for c in df_actual.columns if c.lower() not in COLUMNAS_SISTEMA_OCULTAS)
+        )
 
         # --- ALTA ---
         if accion == "Alta":
@@ -732,7 +765,7 @@ def app_principal():
                 with c_al_top1:
                     st.caption(
                         f"Nuevo registro en **{seccion_activa}** (`{tabla_activa}`) — "
-                        f"**`*` = Obligatorio** | sin `*` = Opcional | Fechas en `DD/MM/YYYY`"
+                        f"**`*` = Obligatorio** | PDFs sin subir usan `{PDF_POR_DEFECTO}` | Fechas en `DD/MM/YYYY`"
                     )
                 with c_al_top2:
                     if st.button("Limpiar", key=f"btn_limpiar_alta_{tabla_activa}", use_container_width=True):
@@ -769,19 +802,12 @@ def app_principal():
 
                     if _es_columna_pdf(col):
                         subido = st.file_uploader(
-                            f"{col}{tope_txt} — {icono_estado} ({tipo_txt} · PDF → `{BUCKET_STORAGE}/{carpeta_activa}`)",
+                            f"{col}{tope_txt} — Por defecto `{PDF_POR_DEFECTO}` (opcional subir PDF → `{BUCKET_STORAGE}/{carpeta_activa}`)",
                             type=["pdf"],
                             key=f"alta_pdf_{tabla_activa}_{g}_{col}",
                         )
                         archivos_pdf_alta[col] = subido
-                        if oblig and subido is None:
-                            _marcar_error(
-                                campos_error_actual,
-                                errores_por_campo_actual,
-                                col,
-                                "Campo PDF obligatorio: adjuntá el archivo.",
-                            )
-                        valores_nuevos[col] = None
+                        valores_nuevos[col] = PDF_POR_DEFECTO
 
                     elif opts_bin is not None:
                         elegido = st.selectbox(
@@ -913,6 +939,8 @@ def app_principal():
                                     )
                                     valores_nuevos[col_pdf] = ruta_pdf
                                     subidos_ok.append(f"`{col_pdf}` → `{ruta_pdf}`")
+                                else:
+                                    valores_nuevos[col_pdf] = PDF_POR_DEFECTO
 
                             _validar_longitudes(
                                 valores_nuevos, esquema_col, campos_error_actual, errores_por_campo_actual
@@ -979,29 +1007,20 @@ def app_principal():
 
                     if _es_columna_pdf(col):
                         actual_str = "" if pd.isna(actual_val) else str(actual_val).strip()
-                        if actual_str:
-                            st.caption(f"Actual en `{col}`: `{actual_str}`")
+                        valor_base_pdf = actual_str or PDF_POR_DEFECTO
+                        st.caption(f"Actual en `{col}`: `{valor_base_pdf}`")
                         subido_mod = st.file_uploader(
-                            f"{col}{tope_txt} — ({tipo_txt} · PDF → `{BUCKET_STORAGE}/{carpeta_activa}`)",
+                            f"{col}{tope_txt} — Subir nuevo PDF o dejar `{valor_base_pdf}`",
                             type=["pdf"],
                             key=f"mod_pdf_{tabla_activa}_{id_sel}_{col}",
                         )
-                        borrar_pdf = False
-                        if not oblig:
-                            borrar_pdf = st.checkbox(
-                                f"Borrar referencia en `{col}` (dejar en NULL)",
-                                value=False,
-                                key=f"mod_pdf_del_{tabla_activa}_{id_sel}_{col}",
-                            )
-                        archivos_pdf_mod[col] = (subido_mod, borrar_pdf)
-                        valores_mod[col] = None if borrar_pdf else (actual_str or None)
-                        if oblig and subido_mod is None and not valores_mod[col]:
-                            _marcar_error(
-                                campos_error_mod,
-                                errores_por_campo_mod,
-                                col,
-                                "Campo PDF obligatorio.",
-                            )
+                        restaurar_vacio = st.checkbox(
+                            f"Restablecer `{col}` a `{PDF_POR_DEFECTO}`",
+                            value=False,
+                            key=f"mod_pdf_def_{tabla_activa}_{id_sel}_{col}",
+                        )
+                        archivos_pdf_mod[col] = (subido_mod, restaurar_vacio)
+                        valores_mod[col] = PDF_POR_DEFECTO if restaurar_vacio else valor_base_pdf
 
                     elif opts_bin is not None:
                         idx_def = 0
@@ -1110,15 +1129,15 @@ def app_principal():
                                 or f"id_{id_sel}"
                             )
                             subidos_ok = []
-                            for col_pdf, (pdf_file, borrar_pdf) in archivos_pdf_mod.items():
+                            for col_pdf, (pdf_file, restaurar_vacio) in archivos_pdf_mod.items():
                                 if pdf_file is not None:
                                     ruta_pdf = subir_pdf_storage(
                                         tabla_activa, pdf_file, ident_pdf, col_pdf
                                     )
                                     valores_mod[col_pdf] = ruta_pdf
                                     subidos_ok.append(f"`{col_pdf}` → `{ruta_pdf}`")
-                                elif borrar_pdf:
-                                    valores_mod[col_pdf] = None
+                                elif restaurar_vacio:
+                                    valores_mod[col_pdf] = PDF_POR_DEFECTO
 
                             _validar_longitudes(
                                 valores_mod, esquema_col, campos_error_mod, errores_por_campo_mod
