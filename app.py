@@ -42,7 +42,7 @@ COLUMNAS_ALERTA_POR_TABLA = {
 }
 
 CAMPOS_RESUMEN_POR_TABLA = {
-    "conductores": ["nombre", "apellido", "dni"],
+    "conductores": ["apellido", "nombre", "dni"],
     "unidades": ["dominio", "patente", "marca", "modelo", "anio", "año"],
 }
 
@@ -63,7 +63,6 @@ OPCIONES_BINARIAS_POR_COLUMNA = {
 def _aplicar_estilos_error(campos_error: set[str]) -> None:
     if not campos_error:
         return
-    # Resalta contenedores y etiquetas que contengan el nombre del campo con error
     st.markdown(
         """
         <style>
@@ -90,7 +89,11 @@ def _get_conn():
     db_url = st.secrets.get("DATABASE_URL", "").strip()
     if not db_url:
         raise ValueError("Falta DATABASE_URL en los Secrets de Streamlit.")
-    return psycopg2.connect(db_url, sslmode="require")
+    conn = psycopg2.connect(db_url, sslmode="require")
+    with conn.cursor() as cur:
+        cur.execute("SET datestyle = 'ISO, DMY';")
+    conn.commit()
+    return conn
 
 
 def _get_storage_config() -> tuple[str, str]:
@@ -170,7 +173,7 @@ def leer_tabla(tabla: str) -> pd.DataFrame:
 
 @st.cache_data(ttl=300, show_spinner=False)
 def obtener_esquema_columnas(tabla: str) -> dict[str, dict]:
-    """Devuelve {columna: {'max_len': int|None, 'not_null': bool, 'is_bool': bool}} desde PostgreSQL."""
+    """Devuelve {columna: {'max_len': int|None, 'not_null': bool, 'is_bool': bool, 'is_date': bool}}."""
     with _get_conn() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
@@ -187,13 +190,14 @@ def obtener_esquema_columnas(tabla: str) -> dict[str, dict]:
     esquema = {}
     for r in rows:
         col = r["column_name"]
+        dtype = str(r.get("data_type", "")).lower()
         tiene_default_serial = bool(r.get("column_default")) and "nextval(" in str(r.get("column_default"))
         es_not_null = (str(r.get("is_nullable", "YES")).upper() == "NO") and not tiene_default_serial
-        es_bool = str(r.get("data_type", "")).lower() == "boolean"
         esquema[col] = {
             "max_len": int(r["character_maximum_length"]) if r.get("character_maximum_length") is not None else None,
             "not_null": es_not_null,
-            "is_bool": es_bool,
+            "is_bool": dtype == "boolean",
+            "is_date": dtype in ("date", "timestamp without time zone", "timestamp with time zone"),
         }
     return esquema
 
@@ -205,7 +209,7 @@ def _validar_longitudes(
     errores_por_campo: dict[str, list[str]],
 ) -> None:
     for col, val in datos.items():
-        if val is None or isinstance(val, bool) or col not in esquema:
+        if val is None or isinstance(val, (bool, date, datetime)) or col not in esquema:
             continue
         max_len = esquema[col].get("max_len")
         if max_len is None:
@@ -224,24 +228,55 @@ def _limpiar_cache_datos():
     leer_tabla.clear()
 
 
+def _preparar_valor_sql(val, col: str, esquema: dict[str, dict]):
+    if val is None:
+        return None
+    if isinstance(val, (date, datetime)):
+        return val.date() if isinstance(val, datetime) else val
+    info = esquema.get(col, {})
+    if info.get("is_date"):
+        parsed = _parse_fecha(val)
+        return parsed if parsed is not None else val
+    return val
+
+
 def poner_fecha_en_null(tabla: str, row_id, columna_fecha: str) -> None:
+    """Pone la fecha en NULL y, si es alerta programada, limpia campos hermanos alerta_prog_*."""
     with _get_conn() as conn:
         with conn.cursor() as cur:
+            cols_a_limpiar = [columna_fecha]
+            if columna_fecha.startswith("alerta_prog_"):
+                cur.execute(
+                    """
+                    SELECT column_name
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public'
+                      AND table_name = %s
+                      AND column_name LIKE 'alerta_prog_%%';
+                    """,
+                    (tabla,),
+                )
+                for (c_prog,) in cur.fetchall():
+                    if c_prog not in cols_a_limpiar:
+                        cols_a_limpiar.append(c_prog)
+
+            sets_sql = ", ".join([f'"{c}" = NULL' for c in cols_a_limpiar])
             cur.execute(
-                f'UPDATE "{tabla}" SET "{columna_fecha}" = NULL WHERE id = %s;',
+                f'UPDATE "{tabla}" SET {sets_sql} WHERE id = %s;',
                 (row_id,),
             )
         conn.commit()
     _limpiar_cache_datos()
 
 
-def insertar_registro(tabla: str, datos: dict) -> None:
+def insertar_registro(tabla: str, datos: dict, esquema: dict[str, dict] | None = None) -> None:
     if not datos:
         return
+    esq = esquema or {}
     cols = list(datos.keys())
     placeholders = ", ".join(["%s"] * len(cols))
     cols_sql = ", ".join([f'"{c}"' for c in cols])
-    vals = [datos[c] for c in cols]
+    vals = [_preparar_valor_sql(datos[c], c, esq) for c in cols]
 
     with _get_conn() as conn:
         with conn.cursor() as cur:
@@ -253,11 +288,12 @@ def insertar_registro(tabla: str, datos: dict) -> None:
     _limpiar_cache_datos()
 
 
-def actualizar_registro(tabla: str, row_id, datos: dict) -> None:
+def actualizar_registro(tabla: str, row_id, datos: dict, esquema: dict[str, dict] | None = None) -> None:
     if not datos:
         return
+    esq = esquema or {}
     sets = ", ".join([f'"{c}" = %s' for c in datos.keys()])
-    vals = list(datos.values()) + [row_id]
+    vals = [_preparar_valor_sql(datos[c], c, esq) for c in datos.keys()] + [row_id]
 
     with _get_conn() as conn:
         with conn.cursor() as cur:
@@ -277,7 +313,12 @@ def eliminar_registro(tabla: str, row_id) -> None:
     _limpiar_cache_datos()
 
 
-def guardar_cambios_grilla(tabla: str, original_df: pd.DataFrame, edited_df: pd.DataFrame) -> int:
+def guardar_cambios_grilla(
+    tabla: str,
+    original_df: pd.DataFrame,
+    edited_df: pd.DataFrame,
+    esquema: dict[str, dict] | None = None,
+) -> int:
     if original_df.empty or edited_df.empty or "id" not in edited_df.columns:
         return 0
 
@@ -298,7 +339,7 @@ def guardar_cambios_grilla(tabla: str, original_df: pd.DataFrame, edited_df: pd.
             if str(v_new) != str(v_old):
                 diffs[col] = v_new
         if diffs:
-            actualizar_registro(tabla, rid, diffs)
+            actualizar_registro(tabla, rid, diffs, esquema=esquema)
             cambios += 1
 
     return cambios
@@ -314,7 +355,6 @@ def _parse_fecha(val):
     if isinstance(val, date):
         return val
     s = str(val).strip()
-    # Priorizar formato argentino DD/MM/YYYY
     for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d"):
         try:
             return datetime.strptime(s[:10], fmt).date()
@@ -341,9 +381,11 @@ def _fecha_por_defecto(col: str, valor_actual=None) -> date:
     return min(max(hoy, FECHA_MIN), FECHA_MAX)
 
 
-def _es_columna_fecha(df: pd.DataFrame, col: str) -> bool:
+def _es_columna_fecha(df: pd.DataFrame, col: str, esquema: dict[str, dict] | None = None) -> bool:
+    if esquema and col in esquema and esquema[col].get("is_date"):
+        return True
     c = col.lower()
-    if any(k in c for k in ("venc", "vto", "fecha", "nac", "vigencia")):
+    if any(k in c for k in ("venc", "vto", "fecha", "nac", "vigencia", "otorg")):
         return True
     if col in df.columns and pd.api.types.is_datetime64_any_dtype(df[col]):
         return True
@@ -424,6 +466,28 @@ def _etiqueta_registro(tabla: str, row: pd.Series) -> str:
     return " | ".join(partes)
 
 
+def _etiqueta_alerta_fila(tabla_sql: str, row: pd.Series) -> str:
+    rid = row.get("id")
+    cols_map = {c.lower(): c for c in row.index}
+
+    if tabla_sql == "conductores":
+        ape_col = cols_map.get("apellido")
+        nom_col = cols_map.get("nombre")
+        ape = str(row[ape_col]).strip() if ape_col and pd.notna(row[ape_col]) else ""
+        nom = str(row[nom_col]).strip() if nom_col and pd.notna(row[nom_col]) else ""
+        if ape and nom:
+            return f"{ape}, {nom}"
+        if ape or nom:
+            return ape or nom
+        return f"ID {rid}"
+
+    for cand in ["dominio", "patente", "unidad", "conductor", "nombre"]:
+        col_real = cols_map.get(cand)
+        if col_real and pd.notna(row[col_real]) and str(row[col_real]).strip() != "":
+            return str(row[col_real]).strip()
+    return f"ID {rid}"
+
+
 def construir_alertas(df_cond: pd.DataFrame, df_unid: pd.DataFrame, dias_aviso: int = 30) -> list[dict]:
     hoy = date.today()
     alertas = []
@@ -438,14 +502,10 @@ def construir_alertas(df_cond: pd.DataFrame, df_unid: pd.DataFrame, dias_aviso: 
             continue
 
         cols_validas = COLUMNAS_ALERTA_POR_TABLA.get(tabla_sql, set())
-        etiqueta_col = next(
-            (c for c in ["nombre", "conductor", "patente", "unidad", "dominio"] if c in df.columns),
-            None,
-        )
 
         for _, r in df.iterrows():
             rid = r.get("id")
-            etiqueta = str(r[etiqueta_col]) if etiqueta_col and pd.notna(r[etiqueta_col]) else f"ID {rid}"
+            etiqueta = _etiqueta_alerta_fila(tabla_sql, r)
 
             for col in df.columns:
                 if col not in cols_validas:
@@ -518,7 +578,6 @@ def app_principal():
     st.session_state.setdefault("errores_alta_campos", {})
     st.session_state.setdefault("errores_mod_campos", {})
 
-    # Barra superior compacta
     c_top1, c_top2 = st.columns([4, 1])
     with c_top1:
         st.markdown(f"### 🚚 Gestión de Flota — `{usuario}` (`{rol}`)")
@@ -527,7 +586,6 @@ def app_principal():
             st.session_state.clear()
             st.rerun()
 
-    # Cargar tablas de Supabase
     try:
         df_conductores = leer_tabla("conductores")
         df_unidades = leer_tabla("unidades")
@@ -544,7 +602,6 @@ def app_principal():
 
     # ==================== COLUMNA IZQUIERDA ====================
     with col_izq:
-        # 1. Apagar alertas
         st.markdown("#### 🔕 Apagar Alertas")
         b_all1, b_all2 = st.columns([1, 1])
         with b_all1:
@@ -604,7 +661,6 @@ def app_principal():
 
         st.divider()
 
-        # 2. SECCION destacada
         st.markdown("### 📂 SECCIÓN")
         seccion_activa = st.radio(
             "Elegí la sección de trabajo:",
@@ -621,7 +677,6 @@ def app_principal():
         except Exception:
             esquema_col = {}
 
-        # 3. Tabla de la sección con edición directa
         st.markdown(f"#### 📋 Base de datos — {seccion_activa}")
         st.caption("Podés editar campos directamente en la tabla y guardar los cambios. Fechas en formato `DD/MM/YYYY`.")
 
@@ -636,7 +691,7 @@ def app_principal():
 
         if st.button("💾 Guardar cambios de la grilla", use_container_width=True):
             try:
-                n = guardar_cambios_grilla(tabla_activa, df_actual, df_editado)
+                n = guardar_cambios_grilla(tabla_activa, df_actual, df_editado, esquema=esquema_col)
                 if n > 0:
                     st.success(f"Se guardaron cambios en {n} registro(s) de `{tabla_activa}`.")
                     st.rerun()
@@ -647,7 +702,6 @@ def app_principal():
 
         st.divider()
 
-        # 4. Menú de Alta, Baja y Modificación
         st.markdown("#### 🛠️ Menú de Registros: Alta, Baja y Modificación")
         accion = st.segmented_control(
             "Acción sobre registros",
@@ -664,7 +718,6 @@ def app_principal():
         if accion != "Modificación":
             st.session_state["errores_mod_campos"] = {}
 
-        # Deduplicar columnas para evitar campos repetidos como psico_dictamen
         campos_editables = list(dict.fromkeys(c for c in df_actual.columns if c != "id"))
 
         # --- ALTA ---
@@ -711,7 +764,7 @@ def app_principal():
                     tipo_txt = "Obligatorio" if oblig else "Opcional"
                     label_col = f"{col}{tope_txt} — {icono_estado} ({tipo_txt})"
 
-                    es_fecha = _es_columna_fecha(df_actual, col)
+                    es_fecha = _es_columna_fecha(df_actual, col, esquema_col)
                     opts_bin = _opciones_binarias_para_columna(df_actual, col, oblig, esquema_col)
 
                     if _es_columna_pdf(col):
@@ -759,7 +812,7 @@ def app_principal():
                                 format="DD/MM/YYYY",
                                 key=f"alta_dt_oblig_{tabla_activa}_{g}_{col}",
                             )
-                            valores_nuevos[col] = f_val.isoformat()
+                            valores_nuevos[col] = f_val
                         else:
                             cargar_fecha = st.checkbox(
                                 f"Cargar fecha en `{col}` ({icono_estado} Opcional — sin marcar queda en NULL)",
@@ -775,7 +828,7 @@ def app_principal():
                                     format="DD/MM/YYYY",
                                     key=f"alta_dt_opt_{tabla_activa}_{g}_{col}",
                                 )
-                                valores_nuevos[col] = f_val.isoformat()
+                                valores_nuevos[col] = f_val
                             else:
                                 valores_nuevos[col] = None
 
@@ -871,7 +924,7 @@ def app_principal():
                                 )
                                 st.rerun()
                             else:
-                                insertar_registro(tabla_activa, valores_nuevos)
+                                insertar_registro(tabla_activa, valores_nuevos, esquema=esquema_col)
                                 st.session_state["alta_habilitada"] = False
                                 st.session_state["alta_gen"] += 1
                                 st.session_state["errores_alta_campos"] = {}
@@ -921,7 +974,7 @@ def app_principal():
                     label_col = f"{col}{tope_txt} — {icono_estado} ({tipo_txt})".replace("—  (", "— (")
                     actual_val = fila_orig[col]
 
-                    es_fecha = _es_columna_fecha(df_actual, col)
+                    es_fecha = _es_columna_fecha(df_actual, col, esquema_col)
                     opts_bin = _opciones_binarias_para_columna(df_actual, col, oblig, esquema_col)
 
                     if _es_columna_pdf(col):
@@ -978,7 +1031,7 @@ def app_principal():
                                 format="DD/MM/YYYY",
                                 key=f"mod_dt_oblig_{tabla_activa}_{id_sel}_{col}",
                             )
-                            valores_mod[col] = f_mod.isoformat()
+                            valores_mod[col] = f_mod
                         else:
                             cargar_fecha_mod = st.checkbox(
                                 f"Cargar fecha en `{col}` (Opcional — sin marcar queda en NULL)",
@@ -994,7 +1047,7 @@ def app_principal():
                                     format="DD/MM/YYYY",
                                     key=f"mod_dt_opt_{tabla_activa}_{id_sel}_{col}",
                                 )
-                                valores_mod[col] = f_mod.isoformat()
+                                valores_mod[col] = f_mod
                             else:
                                 valores_mod[col] = None
 
@@ -1075,7 +1128,7 @@ def app_principal():
                                 st.error("Hay campos que superan el límite de caracteres (marcados en 🔴 rojo).")
                                 st.rerun()
                             else:
-                                actualizar_registro(tabla_activa, id_sel, valores_mod)
+                                actualizar_registro(tabla_activa, id_sel, valores_mod, esquema=esquema_col)
                                 st.session_state["errores_mod_campos"] = {}
                                 msg = f"Registro actualizado en `{tabla_activa}` ({etiqueta_mod_sel})."
                                 if subidos_ok:
