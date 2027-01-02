@@ -13,6 +13,22 @@ TABLAS = {
     "Unidades": "unidades",
 }
 
+COLUMNAS_ALERTA_POR_TABLA = {
+    "conductores": {
+        "licencia_vencimiento",
+        "carnet_manipulacion_vencimiento",
+        "psico_vigencia",
+        "libreta_sanitaria_vencimiento",
+        "alerta_prog_fecha",
+    },
+    "unidades": {
+        "vencimiento_seguro",
+        "vencimiento_rto",
+        "vencimiento_senasa",
+        "alerta_prog_fecha",
+    },
+}
+
 
 # ---------------- CONEXIÓN Y CONSULTAS A SUPABASE ----------------
 
@@ -144,7 +160,7 @@ def construir_alertas(df_cond: pd.DataFrame, df_unid: pd.DataFrame, dias_aviso: 
         if df.empty:
             continue
 
-        # Etiqueta descriptiva del registro si existe
+        cols_validas = COLUMNAS_ALERTA_POR_TABLA.get(tabla_sql, set())
         etiqueta_col = next(
             (c for c in ["nombre", "conductor", "patente", "unidad", "dominio"] if c in df.columns),
             None,
@@ -155,15 +171,7 @@ def construir_alertas(df_cond: pd.DataFrame, df_unid: pd.DataFrame, dias_aviso: 
             etiqueta = str(r[etiqueta_col]) if etiqueta_col and pd.notna(r[etiqueta_col]) else f"ID {rid}"
 
             for col in df.columns:
-                if col == "id":
-                    continue
-                es_fecha_col = (
-                    "venc" in col.lower()
-                    or "vto" in col.lower()
-                    or "fecha" in col.lower()
-                    or pd.api.types.is_datetime64_any_dtype(df[col])
-                )
-                if not es_fecha_col:
+                if col not in cols_validas:
                     continue
 
                 f = _parse_fecha(r[col])
