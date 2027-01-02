@@ -557,7 +557,7 @@ def app_principal():
                 with c_al_top1:
                     st.caption(
                         f"Nuevo registro en **{seccion_activa}** (`{tabla_activa}`) — "
-                        f"**`*` = Obligatorio** | sin `*` = Opcional"
+                        f"**`*` = Obligatorio** | sin `*` = Opcional (fechas opcionales quedan en `NULL` salvo que actives cargar fecha)"
                     )
                 with c_al_top2:
                     if st.button("Limpiar", key=f"btn_limpiar_alta_{tabla_activa}", use_container_width=True):
@@ -569,138 +569,145 @@ def app_principal():
                         st.rerun()
 
                 g = st.session_state["alta_gen"]
-                with st.form(f"form_alta_{tabla_activa}_{g}", clear_on_submit=False):
-                    valores_nuevos = {}
-                    archivos_pdf_alta = {}
-                    obligatorios_faltantes = []
-                    errores_validacion = []
+                valores_nuevos = {}
+                archivos_pdf_alta = {}
+                obligatorios_faltantes = []
+                errores_validacion = []
 
-                    for col in campos_editables:
-                        oblig = _es_columna_obligatoria(tabla_activa, col)
-                        marca = "🔴 * (Obligatorio)" if oblig else "⚪ (Opcional)"
-                        label_col = f"{col} — {marca}"
+                for col in campos_editables:
+                    oblig = _es_columna_obligatoria(tabla_activa, col)
+                    marca = "🔴 * (Obligatorio)" if oblig else "⚪ (Opcional)"
+                    label_col = f"{col} — {marca}"
 
-                        es_fecha = (
-                            "venc" in col.lower()
-                            or "vto" in col.lower()
-                            or "fecha" in col.lower()
-                            or "nac" in col.lower()
-                            or pd.api.types.is_datetime64_any_dtype(df_actual[col])
+                    es_fecha = (
+                        "venc" in col.lower()
+                        or "vto" in col.lower()
+                        or "fecha" in col.lower()
+                        or "nac" in col.lower()
+                        or pd.api.types.is_datetime64_any_dtype(df_actual[col])
+                    )
+                    opts_bin = _opciones_binarias_para_columna(df_actual, col, oblig)
+
+                    if _es_columna_pdf(col):
+                        subido = st.file_uploader(
+                            f"{col} — ⚪ (Archivo PDF opcional que podés subir a `{BUCKET_STORAGE}/{carpeta_activa}`)",
+                            type=["pdf"],
+                            key=f"alta_pdf_{tabla_activa}_{g}_{col}",
                         )
-                        opts_bin = _opciones_binarias_para_columna(df_actual, col, oblig)
+                        archivos_pdf_alta[col] = subido
+                        valores_nuevos[col] = None
 
-                        if _es_columna_pdf(col):
-                            subido = st.file_uploader(
-                                f"{col} — ⚪ (Archivo PDF opcional que podés subir a `{BUCKET_STORAGE}/{carpeta_activa}`)",
-                                type=["pdf"],
-                                key=f"alta_pdf_{tabla_activa}_{g}_{col}",
-                            )
-                            archivos_pdf_alta[col] = subido
+                    elif opts_bin is not None:
+                        elegido = st.selectbox(
+                            label_col,
+                            options=opts_bin,
+                            index=0,
+                            key=f"alta_bin_{tabla_activa}_{g}_{col}",
+                        )
+                        if elegido == "— Sin definir —":
                             valores_nuevos[col] = None
+                            if oblig:
+                                obligatorios_faltantes.append(col)
+                        else:
+                            valores_nuevos[col] = elegido
 
-                        elif opts_bin is not None:
-                            elegido = st.selectbox(
-                                label_col,
-                                options=opts_bin,
-                                index=0,
-                                key=f"alta_bin_{tabla_activa}_{g}_{col}",
-                            )
-                            if elegido == "— Sin definir —":
-                                valores_nuevos[col] = None
-                                if oblig:
-                                    obligatorios_faltantes.append(col)
-                            else:
-                                valores_nuevos[col] = elegido
-
-                        elif es_fecha:
-                            usar_fecha = st.checkbox(
-                                f"Cargar fecha en `{col}` ({'Obligatorio' if oblig else 'Opcional'})",
-                                value=oblig,
-                                key=f"alta_chk_{tabla_activa}_{g}_{col}",
-                            )
+                    elif es_fecha:
+                        if oblig:
                             f_val = st.date_input(
-                                f"Fecha `{col}`",
+                                f"{col} — 🔴 * (Obligatorio)",
                                 value=_fecha_por_defecto(col),
                                 min_value=FECHA_MIN,
                                 max_value=FECHA_MAX,
-                                key=f"alta_dt_{tabla_activa}_{g}_{col}",
+                                key=f"alta_dt_oblig_{tabla_activa}_{g}_{col}",
                             )
-                            if usar_fecha:
+                            valores_nuevos[col] = f_val.isoformat()
+                        else:
+                            cargar_fecha = st.checkbox(
+                                f"Cargar fecha en `{col}` (Opcional — si no se marca queda en NULL)",
+                                value=False,
+                                key=f"alta_chk_opt_{tabla_activa}_{g}_{col}",
+                            )
+                            if cargar_fecha:
+                                f_val = st.date_input(
+                                    f"Fecha `{col}`",
+                                    value=_fecha_por_defecto(col),
+                                    min_value=FECHA_MIN,
+                                    max_value=FECHA_MAX,
+                                    key=f"alta_dt_opt_{tabla_activa}_{g}_{col}",
+                                )
                                 valores_nuevos[col] = f_val.isoformat()
                             else:
                                 valores_nuevos[col] = None
-                                if oblig:
-                                    obligatorios_faltantes.append(col)
 
-                        elif pd.api.types.is_integer_dtype(df_actual[col]):
-                            num_val = st.number_input(
-                                label_col,
-                                step=1,
-                                value=0,
-                                key=f"alta_num_{tabla_activa}_{g}_{col}",
-                            )
-                            if oblig and num_val == 0:
+                    elif pd.api.types.is_integer_dtype(df_actual[col]):
+                        num_val = st.number_input(
+                            label_col,
+                            step=1,
+                            value=0,
+                            key=f"alta_num_{tabla_activa}_{g}_{col}",
+                        )
+                        if oblig and num_val == 0:
+                            obligatorios_faltantes.append(col)
+                        valores_nuevos[col] = int(num_val)
+
+                    else:
+                        txt = st.text_input(
+                            label_col,
+                            value="",
+                            key=f"alta_txt_{tabla_activa}_{g}_{col}",
+                        ).strip()
+                        if txt == "":
+                            valores_nuevos[col] = None
+                            if oblig:
                                 obligatorios_faltantes.append(col)
-                            valores_nuevos[col] = int(num_val)
-
                         else:
-                            txt = st.text_input(
-                                label_col,
-                                value="",
-                                key=f"alta_txt_{tabla_activa}_{g}_{col}",
-                            ).strip()
-                            if txt == "":
-                                valores_nuevos[col] = None
-                                if oblig:
-                                    obligatorios_faltantes.append(col)
-                            else:
-                                if "dni" in col.lower():
-                                    solo_digitos = "".join(ch for ch in txt if ch.isdigit())
-                                    if len(solo_digitos) < 7 or len(solo_digitos) > 9:
-                                        errores_validacion.append(
-                                            f"`{col}` debe tener entre 7 y 9 dígitos numéricos."
-                                        )
-                                valores_nuevos[col] = txt
+                            if "dni" in col.lower():
+                                solo_digitos = "".join(ch for ch in txt if ch.isdigit())
+                                if len(solo_digitos) < 7 or len(solo_digitos) > 9:
+                                    errores_validacion.append(
+                                        f"`{col}` debe tener entre 7 y 9 dígitos numéricos."
+                                    )
+                            valores_nuevos[col] = txt
 
-                    if st.form_submit_button("💾 Guardar alta", type="primary"):
-                        if obligatorios_faltantes or errores_validacion:
-                            if obligatorios_faltantes:
-                                st.error(
-                                    "Faltan completar campos obligatorios: "
-                                    + ", ".join(f"`{c}`" for c in obligatorios_faltantes)
-                                )
-                            for err in errores_validacion:
-                                st.error(err)
-                            st.info("No se guardó el registro y se conservaron todos los datos que cargaste.")
-                        else:
-                            try:
-                                ident_pdf = (
-                                    valores_nuevos.get("dni")
-                                    or valores_nuevos.get("dominio")
-                                    or valores_nuevos.get("patente")
-                                    or valores_nuevos.get("nombre")
-                                    or "registro"
-                                )
-                                subidos_ok = []
-                                for col_pdf, pdf_file in archivos_pdf_alta.items():
-                                    if pdf_file is not None:
-                                        ruta_pdf = subir_pdf_storage(
-                                            tabla_activa, pdf_file, ident_pdf, col_pdf
-                                        )
-                                        valores_nuevos[col_pdf] = ruta_pdf
-                                        subidos_ok.append(f"`{col_pdf}` → `{ruta_pdf}`")
+                if st.button("💾 Guardar alta", type="primary", key=f"btn_guardar_alta_{tabla_activa}_{g}"):
+                    if obligatorios_faltantes or errores_validacion:
+                        if obligatorios_faltantes:
+                            st.error(
+                                "Faltan completar campos obligatorios: "
+                                + ", ".join(f"`{c}`" for c in obligatorios_faltantes)
+                            )
+                        for err in errores_validacion:
+                            st.error(err)
+                        st.info("No se guardó el registro y se conservaron todos los datos que cargaste.")
+                    else:
+                        try:
+                            ident_pdf = (
+                                valores_nuevos.get("dni")
+                                or valores_nuevos.get("dominio")
+                                or valores_nuevos.get("patente")
+                                or valores_nuevos.get("nombre")
+                                or "registro"
+                            )
+                            subidos_ok = []
+                            for col_pdf, pdf_file in archivos_pdf_alta.items():
+                                if pdf_file is not None:
+                                    ruta_pdf = subir_pdf_storage(
+                                        tabla_activa, pdf_file, ident_pdf, col_pdf
+                                    )
+                                    valores_nuevos[col_pdf] = ruta_pdf
+                                    subidos_ok.append(f"`{col_pdf}` → `{ruta_pdf}`")
 
-                                insertar_registro(tabla_activa, valores_nuevos)
-                                st.session_state["alta_habilitada"] = False
-                                st.session_state["alta_gen"] += 1
-                                msg = f"Registro agregado en `{tabla_activa}`."
-                                if subidos_ok:
-                                    msg += " PDFs subidos: " + ", ".join(subidos_ok) + "."
-                                st.success(msg)
-                                st.rerun()
-                            except Exception as e:
-                                st.error(f"Error al guardar en Supabase: {e}")
-                                st.info("Se conservaron los datos ingresados para que puedas corregirlos.")
+                            insertar_registro(tabla_activa, valores_nuevos)
+                            st.session_state["alta_habilitada"] = False
+                            st.session_state["alta_gen"] += 1
+                            msg = f"Registro agregado en `{tabla_activa}`."
+                            if subidos_ok:
+                                msg += " PDFs subidos: " + ", ".join(subidos_ok) + "."
+                            st.success(msg)
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"Error al guardar en Supabase: {e}")
+                            st.info("Se conservaron los datos ingresados para que puedas corregirlos.")
 
         # --- MODIFICACIÓN ---
         elif accion == "Modificación":
@@ -719,130 +726,142 @@ def app_principal():
                 id_sel = opciones_mod[etiqueta_mod_sel]
                 fila_orig = df_actual[df_actual["id"] == id_sel].iloc[0]
 
-                with st.form(f"form_mod_{tabla_activa}_{id_sel}", clear_on_submit=False):
-                    valores_mod = {}
-                    archivos_pdf_mod = {}
+                valores_mod = {}
+                archivos_pdf_mod = {}
 
-                    for col in campos_editables:
-                        oblig = _es_columna_obligatoria(tabla_activa, col)
-                        marca = "* (Obligatorio)" if oblig else "(Opcional)"
-                        label_col = f"{col} — {marca}"
-                        actual_val = fila_orig[col]
+                for col in campos_editables:
+                    oblig = _es_columna_obligatoria(tabla_activa, col)
+                    marca = "* (Obligatorio)" if oblig else "(Opcional)"
+                    label_col = f"{col} — {marca}"
+                    actual_val = fila_orig[col]
 
-                        es_fecha = (
-                            "venc" in col.lower()
-                            or "vto" in col.lower()
-                            or "fecha" in col.lower()
-                            or "nac" in col.lower()
-                            or pd.api.types.is_datetime64_any_dtype(df_actual[col])
+                    es_fecha = (
+                        "venc" in col.lower()
+                        or "vto" in col.lower()
+                        or "fecha" in col.lower()
+                        or "nac" in col.lower()
+                        or pd.api.types.is_datetime64_any_dtype(df_actual[col])
+                    )
+                    opts_bin = _opciones_binarias_para_columna(df_actual, col, oblig)
+
+                    if _es_columna_pdf(col):
+                        actual_str = "" if pd.isna(actual_val) else str(actual_val).strip()
+                        if actual_str:
+                            st.caption(f"Actual en `{col}`: `{actual_str}`")
+                        subido_mod = st.file_uploader(
+                            f"{col} — (Archivo PDF opcional que podés subir a `{BUCKET_STORAGE}/{carpeta_activa}`)",
+                            type=["pdf"],
+                            key=f"mod_pdf_{tabla_activa}_{id_sel}_{col}",
                         )
-                        opts_bin = _opciones_binarias_para_columna(df_actual, col, oblig)
+                        borrar_pdf = st.checkbox(
+                            f"Borrar referencia en `{col}` (dejar en NULL)",
+                            value=False,
+                            key=f"mod_pdf_del_{tabla_activa}_{id_sel}_{col}",
+                        )
+                        archivos_pdf_mod[col] = (subido_mod, borrar_pdf)
+                        valores_mod[col] = None if borrar_pdf else (actual_str or None)
 
-                        if _es_columna_pdf(col):
-                            actual_str = "" if pd.isna(actual_val) else str(actual_val).strip()
-                            if actual_str:
-                                st.caption(f"Actual en `{col}`: `{actual_str}`")
-                            subido_mod = st.file_uploader(
-                                f"{col} — (Archivo PDF opcional que podés subir a `{BUCKET_STORAGE}/{carpeta_activa}`)",
-                                type=["pdf"],
-                                key=f"mod_pdf_{tabla_activa}_{id_sel}_{col}",
-                            )
-                            borrar_pdf = st.checkbox(
-                                f"Borrar referencia en `{col}` (dejar en NULL)",
-                                value=False,
-                                key=f"mod_pdf_del_{tabla_activa}_{id_sel}_{col}",
-                            )
-                            archivos_pdf_mod[col] = (subido_mod, borrar_pdf)
-                            valores_mod[col] = None if borrar_pdf else (actual_str or None)
+                    elif opts_bin is not None:
+                        idx_def = 0
+                        if pd.notna(actual_val) and actual_val in opts_bin:
+                            idx_def = opts_bin.index(actual_val)
+                        elif pd.notna(actual_val) and str(actual_val) in [str(o) for o in opts_bin]:
+                            for i_o, o_v in enumerate(opts_bin):
+                                if str(o_v) == str(actual_val):
+                                    idx_def = i_o
+                                    break
+                        elegido_mod = st.selectbox(
+                            label_col,
+                            options=opts_bin,
+                            index=idx_def,
+                            key=f"mod_bin_{tabla_activa}_{id_sel}_{col}",
+                        )
+                        valores_mod[col] = None if elegido_mod == "— Sin definir —" else elegido_mod
 
-                        elif opts_bin is not None:
-                            idx_def = 0
-                            if pd.notna(actual_val) and actual_val in opts_bin:
-                                idx_def = opts_bin.index(actual_val)
-                            elif pd.notna(actual_val) and str(actual_val) in [str(o) for o in opts_bin]:
-                                for i_o, o_v in enumerate(opts_bin):
-                                    if str(o_v) == str(actual_val):
-                                        idx_def = i_o
-                                        break
-                            elegido_mod = st.selectbox(
-                                label_col,
-                                options=opts_bin,
-                                index=idx_def,
-                                key=f"mod_bin_{tabla_activa}_{id_sel}_{col}",
-                            )
-                            valores_mod[col] = None if elegido_mod == "— Sin definir —" else elegido_mod
-
-                        elif es_fecha:
-                            parsed = _parse_fecha(actual_val)
-                            mantener_null = st.checkbox(
-                                f"Dejar `{col}` en NULL",
-                                value=(parsed is None),
-                                key=f"mod_null_{tabla_activa}_{id_sel}_{col}",
-                            )
+                    elif es_fecha:
+                        parsed = _parse_fecha(actual_val)
+                        if oblig:
                             f_mod = st.date_input(
-                                f"Fecha `{col}`",
+                                f"{col} — * (Obligatorio)",
                                 value=_fecha_por_defecto(col, actual_val),
                                 min_value=FECHA_MIN,
                                 max_value=FECHA_MAX,
-                                key=f"mod_dt_{tabla_activa}_{id_sel}_{col}",
+                                key=f"mod_dt_oblig_{tabla_activa}_{id_sel}_{col}",
                             )
-                            valores_mod[col] = None if mantener_null else f_mod.isoformat()
-
-                        elif pd.api.types.is_integer_dtype(df_actual[col]):
-                            base_int = 0 if pd.isna(actual_val) else int(actual_val)
-                            valores_mod[col] = st.number_input(
-                                label_col,
-                                step=1,
-                                value=base_int,
-                                key=f"mod_num_{tabla_activa}_{id_sel}_{col}",
-                            )
-
+                            valores_mod[col] = f_mod.isoformat()
                         else:
-                            base_str = "" if pd.isna(actual_val) else str(actual_val)
-                            nuevo_str = st.text_input(
-                                label_col,
-                                value=base_str,
-                                key=f"mod_txt_{tabla_activa}_{id_sel}_{col}",
-                            ).strip()
-                            valores_mod[col] = nuevo_str if nuevo_str != "" else None
-
-                    if st.form_submit_button("✏️ Guardar modificación", type="primary"):
-                        faltantes_mod = [
-                            c for c in campos_editables
-                            if _es_columna_obligatoria(tabla_activa, c) and valores_mod.get(c) in (None, "")
-                        ]
-                        if faltantes_mod:
-                            st.error(
-                                "No podés dejar vacíos los campos obligatorios: "
-                                + ", ".join(f"`{c}`" for c in faltantes_mod)
+                            cargar_fecha_mod = st.checkbox(
+                                f"Cargar fecha en `{col}` (Opcional — sin marcar queda en NULL)",
+                                value=(parsed is not None),
+                                key=f"mod_chk_opt_{tabla_activa}_{id_sel}_{col}",
                             )
-                        else:
-                            try:
-                                ident_pdf = (
-                                    valores_mod.get("dni")
-                                    or valores_mod.get("dominio")
-                                    or valores_mod.get("patente")
-                                    or f"id_{id_sel}"
+                            if cargar_fecha_mod:
+                                f_mod = st.date_input(
+                                    f"Fecha `{col}`",
+                                    value=_fecha_por_defecto(col, actual_val),
+                                    min_value=FECHA_MIN,
+                                    max_value=FECHA_MAX,
+                                    key=f"mod_dt_opt_{tabla_activa}_{id_sel}_{col}",
                                 )
-                                subidos_ok = []
-                                for col_pdf, (pdf_file, borrar_pdf) in archivos_pdf_mod.items():
-                                    if pdf_file is not None:
-                                        ruta_pdf = subir_pdf_storage(
-                                            tabla_activa, pdf_file, ident_pdf, col_pdf
-                                        )
-                                        valores_mod[col_pdf] = ruta_pdf
-                                        subidos_ok.append(f"`{col_pdf}` → `{ruta_pdf}`")
-                                    elif borrar_pdf:
-                                        valores_mod[col_pdf] = None
+                                valores_mod[col] = f_mod.isoformat()
+                            else:
+                                valores_mod[col] = None
 
-                                actualizar_registro(tabla_activa, id_sel, valores_mod)
-                                msg = f"Registro actualizado en `{tabla_activa}` ({etiqueta_mod_sel})."
-                                if subidos_ok:
-                                    msg += " PDFs subidos: " + ", ".join(subidos_ok) + "."
-                                st.success(msg)
-                                st.rerun()
-                            except Exception as e:
-                                st.error(f"Error al modificar: {e}")
+                    elif pd.api.types.is_integer_dtype(df_actual[col]):
+                        base_int = 0 if pd.isna(actual_val) else int(actual_val)
+                        valores_mod[col] = st.number_input(
+                            label_col,
+                            step=1,
+                            value=base_int,
+                            key=f"mod_num_{tabla_activa}_{id_sel}_{col}",
+                        )
+
+                    else:
+                        base_str = "" if pd.isna(actual_val) else str(actual_val)
+                        nuevo_str = st.text_input(
+                            label_col,
+                            value=base_str,
+                            key=f"mod_txt_{tabla_activa}_{id_sel}_{col}",
+                        ).strip()
+                        valores_mod[col] = nuevo_str if nuevo_str != "" else None
+
+                if st.button("✏️ Guardar modificación", type="primary", key=f"btn_guardar_mod_{tabla_activa}_{id_sel}"):
+                    faltantes_mod = [
+                        c for c in campos_editables
+                        if _es_columna_obligatoria(tabla_activa, c) and valores_mod.get(c) in (None, "")
+                    ]
+                    if faltantes_mod:
+                        st.error(
+                            "No podés dejar vacíos los campos obligatorios: "
+                            + ", ".join(f"`{c}`" for c in faltantes_mod)
+                        )
+                    else:
+                        try:
+                            ident_pdf = (
+                                valores_mod.get("dni")
+                                or valores_mod.get("dominio")
+                                or valores_mod.get("patente")
+                                or f"id_{id_sel}"
+                            )
+                            subidos_ok = []
+                            for col_pdf, (pdf_file, borrar_pdf) in archivos_pdf_mod.items():
+                                if pdf_file is not None:
+                                    ruta_pdf = subir_pdf_storage(
+                                        tabla_activa, pdf_file, ident_pdf, col_pdf
+                                    )
+                                    valores_mod[col_pdf] = ruta_pdf
+                                    subidos_ok.append(f"`{col_pdf}` → `{ruta_pdf}`")
+                                elif borrar_pdf:
+                                    valores_mod[col_pdf] = None
+
+                            actualizar_registro(tabla_activa, id_sel, valores_mod)
+                            msg = f"Registro actualizado en `{tabla_activa}` ({etiqueta_mod_sel})."
+                            if subidos_ok:
+                                msg += " PDFs subidos: " + ", ".join(subidos_ok) + "."
+                            st.success(msg)
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"Error al modificar: {e}")
 
         # --- BAJA ---
         elif accion == "Baja":
