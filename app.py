@@ -1,5 +1,9 @@
 # app.py
 from datetime import date, datetime
+from io import BytesIO
+import re
+import urllib.error
+import urllib.request
 import pandas as pd
 import psycopg2
 from psycopg2.extras import RealDictCursor
@@ -11,6 +15,12 @@ st.set_page_config(page_title="Gestión de Flota", page_icon="🚚", layout="wid
 TABLAS = {
     "Conductores": "conductores",
     "Unidades": "unidades",
+}
+
+BUCKET_STORAGE = "documentos_flota"
+CARPETA_STORAGE_POR_TABLA = {
+    "conductores": "CONDUCTORES",
+    "unidades": "UNIDADES",
 }
 
 COLUMNAS_ALERTA_POR_TABLA = {
@@ -34,6 +44,18 @@ CAMPOS_RESUMEN_POR_TABLA = {
     "unidades": ["dominio", "patente", "marca", "modelo", "anio", "año"],
 }
 
+CAMPOS_OBLIGATORIOS_POR_TABLA = {
+    "conductores": {"nombre", "apellido", "dni"},
+    "unidades": {"dominio", "patente", "marca", "modelo", "anio", "año"},
+}
+
+OPCIONES_BINARIAS_POR_COLUMNA = {
+    "apto": ["Apto", "No apto"],
+    "psico_apto": ["Apto", "No apto"],
+    "habilitado": ["Habilitado", "No habilitado"],
+    "activo": ["Activo", "Inactivo"],
+}
+
 
 # ---------------- CONEXIÓN Y CONSULTAS A SUPABASE ----------------
 
@@ -42,6 +64,71 @@ def _get_conn():
     if not db_url:
         raise ValueError("Falta DATABASE_URL en los Secrets de Streamlit.")
     return psycopg2.connect(db_url, sslmode="require")
+
+
+def _get_storage_config() -> tuple[str, str]:
+    supa_url = st.secrets.get("SUPABASE_URL", "").strip().rstrip("/")
+    if not supa_url:
+        db_url = st.secrets.get("DATABASE_URL", "").strip()
+        m = re.search(r"@db\.([a-z0-9]+)\.supabase\.co", db_url)
+        if m:
+            supa_url = f"https://{m.group(1)}.supabase.co"
+    if not supa_url:
+        raise ValueError("Falta SUPABASE_URL en los Secrets de Streamlit.")
+
+    supa_key = (
+        st.secrets.get("SUPABASE_KEY", "")
+        or st.secrets.get("SUPABASE_SERVICE_KEY", "")
+        or st.secrets.get("SUPABASE_SERVICE_ROLE_KEY", "")
+        or st.secrets.get("SUPABASE_ANON_KEY", "")
+    ).strip()
+    if not supa_key:
+        raise ValueError("Falta SUPABASE_KEY en los Secrets de Streamlit.")
+
+    return supa_url, supa_key
+
+
+def _sanitizar_nombre_archivo(nombre: str) -> str:
+    limpio = re.sub(r"[^A-Za-z0-9._-]", "_", nombre.strip())
+    return limpio or "documento.pdf"
+
+
+def subir_pdf_storage(tabla: str, archivo_pdf, identificador: str = "") -> str:
+    """Sube un PDF a documentos_flota/CONDUCTORES o documentos_flota/UNIDADES y devuelve su ruta."""
+    supa_url, supa_key = _get_storage_config()
+    carpeta = CARPETA_STORAGE_POR_TABLA.get(tabla, tabla.upper())
+
+    nombre_limpio = _sanitizar_nombre_archivo(archivo_pdf.name)
+    if not nombre_limpio.lower().endswith(".pdf"):
+        nombre_limpio += ".pdf"
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    id_limpio = _sanitizar_nombre_archivo(str(identificador)) if identificador else "sin_id"
+    ruta_objeto = f"{carpeta}/{id_limpio}_{stamp}_{nombre_limpio}"
+
+    endpoint = f"{supa_url}/storage/v1/object/{BUCKET_STORAGE}/{ruta_objeto}"
+    contenido = archivo_pdf.getvalue()
+
+    req = urllib.request.Request(
+        endpoint,
+        data=contenido,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {supa_key}",
+            "apikey": supa_key,
+            "Content-Type": "application/pdf",
+            "x-upsert": "true",
+        },
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            resp.read()
+    except urllib.error.HTTPError as e:
+        detalle = e.read().decode("utf-8", errors="ignore")
+        raise RuntimeError(f"Error HTTP {e.code} al subir PDF a Storage: {detalle}") from e
+
+    return f"{BUCKET_STORAGE}/{ruta_objeto}"
 
 
 @st.cache_data(ttl=30, show_spinner=False)
@@ -137,7 +224,7 @@ def guardar_cambios_grilla(tabla: str, original_df: pd.DataFrame, edited_df: pd.
     return cambios
 
 
-# ---------------- HELPERS DE FORMATO Y ALERTAS ----------------
+# ---------------- HELPERS DE FORMATO, CAMPOS Y ALERTAS ----------------
 
 def _parse_fecha(val):
     if val is None or pd.isna(val) or val == "":
@@ -152,12 +239,60 @@ def _parse_fecha(val):
         return None
 
 
+def _es_columna_obligatoria(tabla: str, col: str) -> bool:
+    obligs = {c.lower() for c in CAMPOS_OBLIGATORIOS_POR_TABLA.get(tabla, set())}
+    return col.lower() in obligs
+
+
+def _es_columna_booleana(df: pd.DataFrame, col: str) -> bool:
+    if col not in df.columns:
+        return False
+    if pd.api.types.is_bool_dtype(df[col]):
+        return True
+    no_nulos = [v for v in df[col].dropna().tolist()]
+    if no_nulos and all(isinstance(v, bool) for v in no_nulos):
+        return True
+    return False
+
+
+def _opciones_binarias_para_columna(df: pd.DataFrame, col: str, obligatorio: bool) -> list | None:
+    c_low = col.lower()
+    if c_low in OPCIONES_BINARIAS_POR_COLUMNA:
+        opts = list(OPCIONES_BINARIAS_POR_COLUMNA[c_low])
+        if not obligatorio:
+            opts.insert(0, "— Sin definir —")
+        return opts
+
+    if "apto" in c_low:
+        opts = ["Apto", "No apto"]
+        if not obligatorio:
+            opts.insert(0, "— Sin definir —")
+        return opts
+
+    if _es_columna_booleana(df, col):
+        opts = [True, False]
+        if not obligatorio:
+            return ["— Sin definir —", True, False]
+        return opts
+
+    return None
+
+
+def _columna_documento_pdf(df: pd.DataFrame) -> str | None:
+    for col in df.columns:
+        c = col.lower()
+        if c == "id":
+            continue
+        if any(k in c for k in ("pdf", "documento", "archivo", "doc_")):
+            return col
+    return None
+
+
 def _etiqueta_registro(tabla: str, row: pd.Series) -> str:
     rid = row.get("id", "?")
     candidatos = CAMPOS_RESUMEN_POR_TABLA.get(tabla, [])
     partes = [f"ID {rid}"]
 
-    # Buscar columnas coincidiendo sin distinguir mayúsculas
     cols_map = {c.lower(): c for c in row.index}
     vistos_valores = set()
 
@@ -165,7 +300,6 @@ def _etiqueta_registro(tabla: str, row: pd.Series) -> str:
         col_real = cols_map.get(cand.lower())
         if col_real and pd.notna(row[col_real]) and str(row[col_real]).strip() != "":
             val_str = str(row[col_real]).strip()
-            # Evitar duplicar si existe dominio y patente con el mismo valor
             clave_dedup = f"{cand.lower().replace('patente', 'dominio')}:{val_str.lower()}"
             if clave_dedup not in vistos_valores:
                 vistos_valores.add(clave_dedup)
@@ -263,6 +397,7 @@ def app_principal():
     st.session_state.setdefault("confirmar_apagar_individual", False)
     st.session_state.setdefault("alta_habilitada", False)
     st.session_state.setdefault("baja_paso_2", None)
+    st.session_state.setdefault("alta_gen", 0)
 
     # Barra superior compacta
     c_top1, c_top2 = st.columns([4, 1])
@@ -360,6 +495,8 @@ def app_principal():
         )
         tabla_activa = TABLAS[seccion_activa]
         df_actual = df_conductores if tabla_activa == "conductores" else df_unidades
+        carpeta_activa = CARPETA_STORAGE_POR_TABLA[tabla_activa]
+        col_pdf_bd = _columna_documento_pdf(df_actual)
 
         # 3. Tabla de la sección con edición directa
         st.markdown(f"#### 📋 Base de datos — {seccion_activa}")
@@ -403,67 +540,154 @@ def app_principal():
 
         campos_editables = [c for c in df_actual.columns if c != "id"]
 
-        # --- ALTA: solo abre al apretar el botón Alta ---
+        # --- ALTA: solo abre al apretar el botón Alta, con validación, sin perder datos y con PDF ---
         if accion == "Alta":
             if not st.session_state["alta_habilitada"]:
                 if st.button("➕ Alta", type="primary", key=f"btn_abrir_alta_{tabla_activa}"):
                     st.session_state["alta_habilitada"] = True
                     st.rerun()
             else:
-                c_al_top1, c_al_top2 = st.columns([3, 1])
+                c_al_top1, c_al_top2, c_al_top3 = st.columns([2.5, 1, 1])
                 with c_al_top1:
-                    st.caption(f"Cargando nuevo registro en **{seccion_activa}** (`{tabla_activa}`):")
+                    st.caption(
+                        f"Nuevo registro en **{seccion_activa}** (`{tabla_activa}`) — "
+                        f"**`*` = Obligatorio** | sin `*` = Opcional"
+                    )
                 with c_al_top2:
+                    if st.button("Limpiar", key=f"btn_limpiar_alta_{tabla_activa}", use_container_width=True):
+                        st.session_state["alta_gen"] += 1
+                        st.rerun()
+                with c_al_top3:
                     if st.button("Cerrar", key=f"btn_cerrar_alta_{tabla_activa}", use_container_width=True):
                         st.session_state["alta_habilitada"] = False
                         st.rerun()
 
-                with st.form(f"form_alta_{tabla_activa}", clear_on_submit=True):
+                g = st.session_state["alta_gen"]
+                with st.form(f"form_alta_{tabla_activa}_{g}", clear_on_submit=False):
                     valores_nuevos = {}
+                    obligatorios_faltantes = []
+                    errores_validacion = []
+
                     for col in campos_editables:
+                        oblig = _es_columna_obligatoria(tabla_activa, col)
+                        marca = "🔴 * (Obligatorio)" if oblig else "⚪ (Opcional)"
+                        label_col = f"{col} — {marca}"
+
                         es_fecha = (
                             "venc" in col.lower()
                             or "vto" in col.lower()
                             or "fecha" in col.lower()
                             or pd.api.types.is_datetime64_any_dtype(df_actual[col])
                         )
-                        if es_fecha:
+                        opts_bin = _opciones_binarias_para_columna(df_actual, col, oblig)
+
+                        if opts_bin is not None:
+                            elegido = st.selectbox(
+                                label_col,
+                                options=opts_bin,
+                                index=0,
+                                key=f"alta_bin_{tabla_activa}_{g}_{col}",
+                            )
+                            if elegido == "— Sin definir —":
+                                valores_nuevos[col] = None
+                                if oblig:
+                                    obligatorios_faltantes.append(col)
+                            else:
+                                valores_nuevos[col] = elegido
+
+                        elif es_fecha:
                             usar_fecha = st.checkbox(
-                                f"Cargar fecha en `{col}`",
-                                value=False,
-                                key=f"chk_{tabla_activa}_{col}",
+                                f"Cargar fecha en `{col}` ({'Obligatorio' if oblig else 'Opcional'})",
+                                value=oblig,
+                                key=f"alta_chk_{tabla_activa}_{g}_{col}",
                             )
                             f_val = st.date_input(
-                                f"Valor `{col}`",
+                                f"Fecha `{col}`",
                                 value=date.today(),
-                                key=f"dt_{tabla_activa}_{col}",
+                                key=f"alta_dt_{tabla_activa}_{g}_{col}",
                             )
-                            valores_nuevos[col] = f_val.isoformat() if usar_fecha else None
+                            if usar_fecha:
+                                valores_nuevos[col] = f_val.isoformat()
+                            else:
+                                valores_nuevos[col] = None
+                                if oblig:
+                                    obligatorios_faltantes.append(col)
+
                         elif pd.api.types.is_integer_dtype(df_actual[col]):
-                            valores_nuevos[col] = st.number_input(
-                                col,
+                            num_val = st.number_input(
+                                label_col,
                                 step=1,
                                 value=0,
-                                key=f"num_{tabla_activa}_{col}",
+                                key=f"alta_num_{tabla_activa}_{g}_{col}",
                             )
+                            if oblig and num_val == 0:
+                                obligatorios_faltantes.append(col)
+                            valores_nuevos[col] = int(num_val)
+
                         else:
                             txt = st.text_input(
-                                col,
+                                label_col,
                                 value="",
-                                key=f"txt_{tabla_activa}_{col}",
+                                key=f"alta_txt_{tabla_activa}_{g}_{col}",
                             ).strip()
-                            valores_nuevos[col] = txt if txt != "" else None
+                            if txt == "":
+                                valores_nuevos[col] = None
+                                if oblig:
+                                    obligatorios_faltantes.append(col)
+                            else:
+                                if "dni" in col.lower():
+                                    solo_digitos = "".join(ch for ch in txt if ch.isdigit())
+                                    if len(solo_digitos) < 7 or len(solo_digitos) > 9:
+                                        errores_validacion.append(
+                                            f"`{col}` debe tener entre 7 y 9 dígitos numéricos."
+                                        )
+                                valores_nuevos[col] = txt
+
+                    archivo_pdf_alta = st.file_uploader(
+                        f"Adjuntar PDF (opcional) → `{BUCKET_STORAGE}/{carpeta_activa}`",
+                        type=["pdf"],
+                        key=f"alta_pdf_{tabla_activa}_{g}",
+                    )
 
                     if st.form_submit_button("💾 Guardar alta", type="primary"):
-                        try:
-                            insertar_registro(tabla_activa, valores_nuevos)
-                            st.session_state["alta_habilitada"] = False
-                            st.success(f"Registro agregado en `{tabla_activa}`.")
-                            st.rerun()
-                        except Exception as e:
-                            st.error(f"Error al dar de alta: {e}")
+                        if obligatorios_faltantes or errores_validacion:
+                            if obligatorios_faltantes:
+                                st.error(
+                                    "Faltan completar campos obligatorios: "
+                                    + ", ".join(f"`{c}`" for c in obligatorios_faltantes)
+                                )
+                            for err in errores_validacion:
+                                st.error(err)
+                            st.info("No se guardó el registro y se conservaron todos los datos que cargaste.")
+                        else:
+                            try:
+                                if archivo_pdf_alta is not None:
+                                    ident_pdf = (
+                                        valores_nuevos.get("dni")
+                                        or valores_nuevos.get("dominio")
+                                        or valores_nuevos.get("patente")
+                                        or valores_nuevos.get("nombre")
+                                        or "registro"
+                                    )
+                                    ruta_pdf = subir_pdf_storage(tabla_activa, archivo_pdf_alta, ident_pdf)
+                                    if col_pdf_bd and col_pdf_bd in valores_nuevos:
+                                        valores_nuevos[col_pdf_bd] = ruta_pdf
+                                else:
+                                    ruta_pdf = None
 
-        # --- MODIFICACIÓN: selector con datos clave + carga real del registro elegido ---
+                                insertar_registro(tabla_activa, valores_nuevos)
+                                st.session_state["alta_habilitada"] = False
+                                st.session_state["alta_gen"] += 1
+                                msg = f"Registro agregado en `{tabla_activa}`."
+                                if ruta_pdf:
+                                    msg += f" PDF subido a `{ruta_pdf}`."
+                                st.success(msg)
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"Error al guardar en Supabase: {e}")
+                                st.info("Se conservaron los datos ingresados para que puedas corregirlos.")
+
+        # --- MODIFICACIÓN: selector con datos clave + carga real + subida de PDF ---
         elif accion == "Modificación":
             if df_actual.empty or "id" not in df_actual.columns:
                 st.info("No hay registros disponibles para modificar.")
@@ -480,17 +704,40 @@ def app_principal():
                 id_sel = opciones_mod[etiqueta_mod_sel]
                 fila_orig = df_actual[df_actual["id"] == id_sel].iloc[0]
 
-                with st.form(f"form_mod_{tabla_activa}_{id_sel}"):
+                with st.form(f"form_mod_{tabla_activa}_{id_sel}", clear_on_submit=False):
                     valores_mod = {}
                     for col in campos_editables:
+                        oblig = _es_columna_obligatoria(tabla_activa, col)
+                        marca = "* (Obligatorio)" if oblig else "(Opcional)"
+                        label_col = f"{col} — {marca}"
                         actual_val = fila_orig[col]
+
                         es_fecha = (
                             "venc" in col.lower()
                             or "vto" in col.lower()
                             or "fecha" in col.lower()
                             or pd.api.types.is_datetime64_any_dtype(df_actual[col])
                         )
-                        if es_fecha:
+                        opts_bin = _opciones_binarias_para_columna(df_actual, col, oblig)
+
+                        if opts_bin is not None:
+                            idx_def = 0
+                            if pd.notna(actual_val) and actual_val in opts_bin:
+                                idx_def = opts_bin.index(actual_val)
+                            elif pd.notna(actual_val) and str(actual_val) in [str(o) for o in opts_bin]:
+                                for i_o, o_v in enumerate(opts_bin):
+                                    if str(o_v) == str(actual_val):
+                                        idx_def = i_o
+                                        break
+                            elegido_mod = st.selectbox(
+                                label_col,
+                                options=opts_bin,
+                                index=idx_def,
+                                key=f"mod_bin_{tabla_activa}_{id_sel}_{col}",
+                            )
+                            valores_mod[col] = None if elegido_mod == "— Sin definir —" else elegido_mod
+
+                        elif es_fecha:
                             parsed = _parse_fecha(actual_val)
                             mantener_null = st.checkbox(
                                 f"Dejar `{col}` en NULL",
@@ -503,30 +750,64 @@ def app_principal():
                                 key=f"mod_dt_{tabla_activa}_{id_sel}_{col}",
                             )
                             valores_mod[col] = None if mantener_null else f_mod.isoformat()
+
                         elif pd.api.types.is_integer_dtype(df_actual[col]):
                             base_int = 0 if pd.isna(actual_val) else int(actual_val)
                             valores_mod[col] = st.number_input(
-                                col,
+                                label_col,
                                 step=1,
                                 value=base_int,
                                 key=f"mod_num_{tabla_activa}_{id_sel}_{col}",
                             )
+
                         else:
                             base_str = "" if pd.isna(actual_val) else str(actual_val)
                             nuevo_str = st.text_input(
-                                col,
+                                label_col,
                                 value=base_str,
                                 key=f"mod_txt_{tabla_activa}_{id_sel}_{col}",
                             ).strip()
                             valores_mod[col] = nuevo_str if nuevo_str != "" else None
 
+                    archivo_pdf_mod = st.file_uploader(
+                        f"Subir / reemplazar PDF → `{BUCKET_STORAGE}/{carpeta_activa}`",
+                        type=["pdf"],
+                        key=f"mod_pdf_{tabla_activa}_{id_sel}",
+                    )
+
                     if st.form_submit_button("✏️ Guardar modificación", type="primary"):
-                        try:
-                            actualizar_registro(tabla_activa, id_sel, valores_mod)
-                            st.success(f"Registro actualizado en `{tabla_activa}` ({etiqueta_mod_sel}).")
-                            st.rerun()
-                        except Exception as e:
-                            st.error(f"Error al modificar: {e}")
+                        faltantes_mod = [
+                            c for c in campos_editables
+                            if _es_columna_obligatoria(tabla_activa, c) and valores_mod.get(c) in (None, "")
+                        ]
+                        if faltantes_mod:
+                            st.error(
+                                "No podés dejar vacíos los campos obligatorios: "
+                                + ", ".join(f"`{c}`" for c in faltantes_mod)
+                            )
+                        else:
+                            try:
+                                if archivo_pdf_mod is not None:
+                                    ident_pdf = (
+                                        valores_mod.get("dni")
+                                        or valores_mod.get("dominio")
+                                        or valores_mod.get("patente")
+                                        or f"id_{id_sel}"
+                                    )
+                                    ruta_pdf = subir_pdf_storage(tabla_activa, archivo_pdf_mod, ident_pdf)
+                                    if col_pdf_bd and col_pdf_bd in valores_mod:
+                                        valores_mod[col_pdf_bd] = ruta_pdf
+                                else:
+                                    ruta_pdf = None
+
+                                actualizar_registro(tabla_activa, id_sel, valores_mod)
+                                msg = f"Registro actualizado en `{tabla_activa}` ({etiqueta_mod_sel})."
+                                if ruta_pdf:
+                                    msg += f" PDF subido a `{ruta_pdf}`."
+                                st.success(msg)
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"Error al modificar: {e}")
 
         # --- BAJA: muestra datos clave + alerta + doble confirmación ---
         elif accion == "Baja":
