@@ -9,7 +9,7 @@ from psycopg2.extras import RealDictCursor
 import streamlit as st
 from auth_drive import autenticar_usuario
 
-st.set_page_config(page_title="Gestión de Flota", page_icon="🚚", layout="wide")
+st.set_page_config(page_title="FRIOSAR — Gestión de Flota", page_icon="🚚", layout="wide")
 
 FECHA_MIN = date(1960, 1, 1)
 FECHA_MAX = date(2100, 12, 31)
@@ -68,11 +68,28 @@ OPCIONES_BINARIAS_POR_COLUMNA = {
 }
 
 
-# ---------------- ESTILOS PARA CAMPOS CON ERROR ----------------
+# ---------------- RECURSOS DE MARCA (SUPABASE STORAGE) ----------------
 
-def _aplicar_estilos_error(campos_error: set[str]) -> None:
-    if not campos_error:
-        return
+def _obtener_url_publica(archivo_nombre: str) -> str:
+    """Genera la URL pública de un archivo en el bucket documentos_flota."""
+    supa_url = st.secrets.get("SUPABASE_URL", "").strip().rstrip("/")
+    if not supa_url:
+        db_url = st.secrets.get("DATABASE_URL", "").strip()
+        m = re.search(r"@db\.([a-z0-9]+)\.supabase\.co", db_url)
+        if m:
+            supa_url = f"https://{m.group(1)}.supabase.co"
+    return f"{supa_url}/storage/v1/object/public/{BUCKET_STORAGE}/{archivo_nombre}"
+
+
+URL_LOGO = _obtener_url_publica("logo.png")
+URL_FONDO = _obtener_url_publica("fondoapp.png")
+
+
+# ---------------- ESTILOS VISUALES ----------------
+
+def aplicar_estilos_marca(con_fondo: bool = False):
+    """Aplica el fondo temático, tipografía y estilos de alerta de FRIOSAR."""
+    # Estilo de error en campos
     st.markdown(
         """
         <style>
@@ -86,6 +103,22 @@ def _aplicar_estilos_error(campos_error: set[str]) -> None:
         """,
         unsafe_allow_html=True,
     )
+
+    if con_fondo:
+        # Fondo temático sutil integrado con CSS
+        st.markdown(
+            f"""
+            <style>
+            .stApp {{
+                background-image: linear-gradient(rgba(244, 247, 252, 0.92), rgba(244, 247, 252, 0.92)), url("{URL_FONDO}");
+                background-size: cover;
+                background-position: center;
+                background-attachment: fixed;
+            }}
+            </style>
+            """,
+            unsafe_allow_html=True,
+        )
 
 
 def _marcar_error(campos_error: set[str], errores_por_campo: dict[str, list[str]], col: str, msg: str) -> None:
@@ -134,7 +167,6 @@ def _sanitizar_nombre_archivo(nombre: str) -> str:
 
 
 def subir_pdf_storage(tabla: str, archivo_pdf, identificador: str = "", sufijo_campo: str = "") -> str:
-    """Sube un PDF a documentos_flota/CONDUCTORES o documentos_flota/UNIDADES y devuelve su ruta."""
     supa_url, supa_key = _get_storage_config()
     carpeta = CARPETA_STORAGE_POR_TABLA.get(tabla, tabla.upper())
 
@@ -183,7 +215,6 @@ def leer_tabla(tabla: str) -> pd.DataFrame:
 
 @st.cache_data(ttl=300, show_spinner=False)
 def obtener_esquema_columnas(tabla: str) -> dict[str, dict]:
-    """Devuelve {columna: {'max_len': int|None, 'not_null': bool, 'is_bool': bool, 'is_date': bool, 'has_default': bool}}."""
     with _get_conn() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
@@ -263,7 +294,6 @@ def _completar_marcas_tiempo(datos: dict, esquema: dict[str, dict], es_alta: boo
 
 
 def poner_fecha_en_null(tabla: str, row_id, columna_fecha: str) -> None:
-    """Pone la fecha en NULL y, si es alerta programada, limpia campos hermanos alerta_prog_*."""
     with _get_conn() as conn:
         with conn.cursor() as cur:
             cols_a_limpiar = [columna_fecha]
@@ -563,35 +593,53 @@ def construir_alertas(df_cond: pd.DataFrame, df_unid: pd.DataFrame, dias_aviso: 
     return alertas
 
 
-# ---------------- LOGIN ----------------
+# ---------------- LOGIN CON LOGO Y FONDO ----------------
 
 def pantalla_login():
-    st.title("🚚 Sistema de Gestión de Flota")
-    st.caption("Iniciá sesión para continuar.")
+    aplicar_estilos_marca(con_fondo=True)
 
-    with st.form("form_login", clear_on_submit=False):
-        usuario = st.text_input("Usuario")
-        password = st.text_input("Contraseña", type="password")
-        enviar = st.form_submit_button("Ingresar", type="primary")
+    c_log_izq, c_log_cen, c_log_der = st.columns([1.2, 1.5, 1.2])
 
-    if enviar:
-        try:
-            sesion = autenticar_usuario(usuario, password)
-        except Exception as e:
-            st.error(f"Error al consultar credenciales en Google Drive: {e}")
-            return
+    with c_log_cen:
+        st.markdown("<br><br>", unsafe_allow_html=True)
+        # Mostrar logo centrado
+        st.image(URL_LOGO, use_container_width=True)
 
-        if sesion:
-            st.session_state["sesion"] = sesion
-            st.session_state.setdefault("alertas_ocultas_sesion", set())
-            st.rerun()
-        else:
-            st.error("Usuario o contraseña incorrectos.")
+        st.markdown(
+            """
+            <div style="text-align: center; margin-top: -15px; margin-bottom: 25px;">
+                <h4 style="color: #0D233A; margin: 0; font-weight: 700;">SISTEMA DE GESTIÓN DE FLOTA</h4>
+                <span style="color: #00A8E8; font-size: 0.9rem; font-weight: 500; letter-spacing: 1px;">FRIOSAR TRANSPORTE REFRIGERADO</span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        with st.form("form_login", clear_on_submit=False):
+            usuario = st.text_input("Usuario", placeholder="Ingresá tu usuario")
+            password = st.text_input("Contraseña", type="password", placeholder="••••••••")
+            enviar = st.form_submit_button("INGRESAR AL SISTEMA", type="primary", use_container_width=True)
+
+        if enviar:
+            try:
+                sesion = autenticar_usuario(usuario, password)
+            except Exception as e:
+                st.error(f"Error al consultar credenciales en Google Drive: {e}")
+                return
+
+            if sesion:
+                st.session_state["sesion"] = sesion
+                st.session_state.setdefault("alertas_ocultas_sesion", set())
+                st.rerun()
+            else:
+                st.error("Usuario o contraseña incorrectos.")
 
 
-# ---------------- VISTA PRINCIPAL ----------------
+# ---------------- VISTA PRINCIPAL CON LOGO Y FONDO SUAVE ----------------
 
 def app_principal():
+    aplicar_estilos_marca(con_fondo=True)
+
     sesion = st.session_state["sesion"]
     rol = sesion.get("rol", "usuario")
     usuario = sesion.get("usuario", "")
@@ -604,13 +652,26 @@ def app_principal():
     st.session_state.setdefault("errores_alta_campos", {})
     st.session_state.setdefault("errores_mod_campos", {})
 
-    c_top1, c_top2 = st.columns([4, 1])
-    with c_top1:
-        st.markdown(f"### 🚚 Gestión de Flota — `{usuario}` (`{rol}`)")
-    with c_top2:
+    # Barra superior con logo de FRIOSAR
+    c_top_logo, c_top_tit, c_top_btn = st.columns([0.6, 3.4, 1])
+    with c_top_logo:
+        st.image(URL_LOGO, width=65)
+    with c_top_tit:
+        st.markdown(
+            f"""
+            <div style="margin-top: 5px;">
+                <h3 style="margin: 0; color: #0D233A; font-weight: 700;">FRIOSAR <span style="font-size: 1.1rem; color: #00A8E8; font-weight: 500;">— Gestión de Flota</span></h3>
+                <span style="font-size: 0.85rem; color: #555;">Operador: <b>{usuario}</b> | Rol: <span style="color: #00A8E8; font-weight: 600; text-transform: uppercase;">{rol}</span></span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with c_top_btn:
         if st.button("Cerrar sesión", use_container_width=True):
             st.session_state.clear()
             st.rerun()
+
+    st.markdown("<hr style='margin-top: 8px; margin-bottom: 20px; border-color: #0D233A; opacity: 0.15;'>", unsafe_allow_html=True)
 
     try:
         df_conductores = leer_tabla("conductores")
