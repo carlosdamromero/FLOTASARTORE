@@ -11,6 +11,9 @@ from auth_drive import autenticar_usuario
 
 st.set_page_config(page_title="Gestión de Flota", page_icon="🚚", layout="wide")
 
+FECHA_MIN = date(1960, 1, 1)
+FECHA_MAX = date(2100, 12, 31)
+
 TABLAS = {
     "Conductores": "conductores",
     "Unidades": "unidades",
@@ -237,6 +240,16 @@ def _parse_fecha(val):
         return pd.to_datetime(val).date()
     except Exception:
         return None
+
+
+def _fecha_por_defecto(col: str, valor_actual=None) -> date:
+    parsed = _parse_fecha(valor_actual)
+    if parsed is not None:
+        return min(max(parsed, FECHA_MIN), FECHA_MAX)
+    if "nac" in col.lower():
+        return date(1985, 1, 1)
+    hoy = date.today()
+    return min(max(hoy, FECHA_MIN), FECHA_MAX)
 
 
 def _es_columna_obligatoria(tabla: str, col: str) -> bool:
@@ -571,6 +584,7 @@ def app_principal():
                             "venc" in col.lower()
                             or "vto" in col.lower()
                             or "fecha" in col.lower()
+                            or "nac" in col.lower()
                             or pd.api.types.is_datetime64_any_dtype(df_actual[col])
                         )
                         opts_bin = _opciones_binarias_para_columna(df_actual, col, oblig)
@@ -606,7 +620,9 @@ def app_principal():
                             )
                             f_val = st.date_input(
                                 f"Fecha `{col}`",
-                                value=date.today(),
+                                value=_fecha_por_defecto(col),
+                                min_value=FECHA_MIN,
+                                max_value=FECHA_MAX,
                                 key=f"alta_dt_{tabla_activa}_{g}_{col}",
                             )
                             if usar_fecha:
@@ -717,6 +733,7 @@ def app_principal():
                             "venc" in col.lower()
                             or "vto" in col.lower()
                             or "fecha" in col.lower()
+                            or "nac" in col.lower()
                             or pd.api.types.is_datetime64_any_dtype(df_actual[col])
                         )
                         opts_bin = _opciones_binarias_para_columna(df_actual, col, oblig)
@@ -764,7 +781,9 @@ def app_principal():
                             )
                             f_mod = st.date_input(
                                 f"Fecha `{col}`",
-                                value=parsed or date.today(),
+                                value=_fecha_por_defecto(col, actual_val),
+                                min_value=FECHA_MIN,
+                                max_value=FECHA_MAX,
                                 key=f"mod_dt_{tabla_activa}_{id_sel}_{col}",
                             )
                             valores_mod[col] = None if mantener_null else f_mod.isoformat()
