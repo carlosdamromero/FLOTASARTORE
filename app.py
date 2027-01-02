@@ -1,406 +1,476 @@
 # app.py
-from datetime import date
-from pathlib import Path
-import base64
+from datetime import date, datetime
 import pandas as pd
+import psycopg2
+from psycopg2.extras import RealDictCursor
 import streamlit as st
+from auth_drive import autenticar_usuario
 
-import auth_drive
-import db
+st.set_page_config(page_title="Gestión de Flota", page_icon="🚚", layout="wide")
 
-st.set_page_config(
-    page_title="Gestión de Flota de Transporte",
-    layout="wide",
-    initial_sidebar_state="collapsed",
-)
-
-# --- Datos del membrete y archivos base ---
-APP_NOMBRE = "Sistema de Gestión de Flota"
-APP_VERSION = "v1.0.0"
-NOMBRE_ADMIN = "Administrador del Sistema"
-NOMBRE_EMPRESA = "Nombre de la Empresa de Transporte"
-
-RUTA_LOGO = Path("assets/logo_empresa.png")
-RUTA_VACIO_PDF = Path("assets/vacio.pdf")
+TABLAS = {
+    "Conductores": "conductores",
+    "Unidades": "unidades",
+}
 
 
-def _imagen_a_base64(ruta: Path) -> str | None:
-    if not ruta.exists():
+# ---------------- CONEXIÓN Y CONSULTAS A SUPABASE ----------------
+
+def _get_conn():
+    db_url = st.secrets.get("DATABASE_URL", "").strip()
+    if not db_url:
+        raise ValueError("Falta DATABASE_URL en los Secrets de Streamlit.")
+    return psycopg2.connect(db_url, sslmode="require")
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def leer_tabla(tabla: str) -> pd.DataFrame:
+    with _get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(f'SELECT * FROM "{tabla}" ORDER BY 1 ASC;')
+            rows = cur.fetchall()
+    return pd.DataFrame(rows)
+
+
+def _limpiar_cache_datos():
+    leer_tabla.clear()
+
+
+def poner_fecha_en_null(tabla: str, row_id, columna_fecha: str) -> None:
+    with _get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f'UPDATE "{tabla}" SET "{columna_fecha}" = NULL WHERE id = %s;',
+                (row_id,),
+            )
+        conn.commit()
+    _limpiar_cache_datos()
+
+
+def insertar_registro(tabla: str, datos: dict) -> None:
+    if not datos:
+        return
+    cols = list(datos.keys())
+    placeholders = ", ".join(["%s"] * len(cols))
+    cols_sql = ", ".join([f'"{c}"' for c in cols])
+    vals = [datos[c] for c in cols]
+
+    with _get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f'INSERT INTO "{tabla}" ({cols_sql}) VALUES ({placeholders});',
+                vals,
+            )
+        conn.commit()
+    _limpiar_cache_datos()
+
+
+def actualizar_registro(tabla: str, row_id, datos: dict) -> None:
+    if not datos:
+        return
+    sets = ", ".join([f'"{c}" = %s' for c in datos.keys()])
+    vals = list(datos.values()) + [row_id]
+
+    with _get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f'UPDATE "{tabla}" SET {sets} WHERE id = %s;',
+                vals,
+            )
+        conn.commit()
+    _limpiar_cache_datos()
+
+
+def eliminar_registro(tabla: str, row_id) -> None:
+    with _get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(f'DELETE FROM "{tabla}" WHERE id = %s;', (row_id,))
+        conn.commit()
+    _limpiar_cache_datos()
+
+
+def guardar_cambios_grilla(tabla: str, original_df: pd.DataFrame, edited_df: pd.DataFrame) -> int:
+    if original_df.empty or edited_df.empty or "id" not in edited_df.columns:
+        return 0
+
+    cambios = 0
+    orig_by_id = original_df.set_index("id")
+
+    for _, row in edited_df.iterrows():
+        rid = row["id"]
+        if rid not in orig_by_id.index:
+            continue
+        orig_row = orig_by_id.loc[rid]
+        diffs = {}
+        for col in edited_df.columns:
+            if col == "id":
+                continue
+            v_new = None if pd.isna(row[col]) else row[col]
+            v_old = None if pd.isna(orig_row[col]) else orig_row[col]
+            if str(v_new) != str(v_old):
+                diffs[col] = v_new
+        if diffs:
+            actualizar_registro(tabla, rid, diffs)
+            cambios += 1
+
+    return cambios
+
+
+# ---------------- ALERTAS ----------------
+
+def _parse_fecha(val):
+    if val is None or pd.isna(val) or val == "":
         return None
-    return base64.b64encode(ruta.read_bytes()).decode("utf-8")
+    if isinstance(val, datetime):
+        return val.date()
+    if isinstance(val, date):
+        return val
+    try:
+        return pd.to_datetime(val).date()
+    except Exception:
+        return None
 
 
-def aplicar_fondo_login():
-    b64 = _imagen_a_base64(RUTA_LOGO)
-    if b64:
-        st.markdown(
-            f"""
-            <style>
-            .stApp {{
-                background-image: linear-gradient(rgba(15, 23, 42, 0.78), rgba(15, 23, 42, 0.88)),
-                                  url("data:image/png;base64,{b64}");
-                background-size: cover;
-                background-position: center;
-                background-repeat: no-repeat;
-                background-attachment: fixed;
-            }}
-            </style>
-            """,
-            unsafe_allow_html=True,
-        )
-
-
-def render_membrete():
-    st.markdown("---")
-    st.markdown(
-        f"""
-        <div style="text-align:center; font-size:0.85rem; color:#94a3b8; padding:6px 0;">
-            <strong>{APP_NOMBRE}</strong> · Versión <strong>{APP_VERSION}</strong> ·
-            Administrador: <strong>{NOMBRE_ADMIN}</strong> · Empresa: <strong>{NOMBRE_EMPRESA}</strong>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-
-def calcular_alertas_vigentes(hoy: date) -> list[dict]:
-    """Calcula alertas vigentes según reglas: Amarillo (16-20d), Naranja (15d o 10d), Rojo (<=7d)."""
+def construir_alertas(df_cond: pd.DataFrame, df_unid: pd.DataFrame, dias_aviso: int = 30) -> list[dict]:
+    hoy = date.today()
     alertas = []
 
-    def evaluar_fecha(entidad: str, identificador: str, concepto: str, fecha_venc):
-        if fecha_venc is None or pd.isna(fecha_venc):
-            return
-        f_venc = fecha_venc.date() if hasattr(fecha_venc, "date") else fecha_venc
-        dias = (f_venc - hoy).days
+    fuentes = [
+        ("Conductores", "conductores", df_cond),
+        ("Unidades", "unidades", df_unid),
+    ]
 
-        if dias > 20:
-            return
-        if 16 <= dias <= 20:
-            nivel = "AMARILLO"
-        elif dias in (15, 14, 13, 12, 11) or dias in (10, 9, 8):
-            nivel = "NARANJA"
-        else:
-            nivel = "ROJO"
+    for seccion_label, tabla_sql, df in fuentes:
+        if df.empty:
+            continue
 
-        alertas.append(
-            {
-                "nivel": nivel,
-                "dias": dias,
-                "entidad": entidad,
-                "identificador": identificador,
-                "concepto": concepto,
-                "vence": f_venc.strftime("%d/%m/%Y"),
-            }
+        # Etiqueta descriptiva del registro si existe
+        etiqueta_col = next(
+            (c for c in ["nombre", "conductor", "patente", "unidad", "dominio"] if c in df.columns),
+            None,
         )
 
-    try:
-        df_cond = db.listar_conductores(solo_activos=True)
-        for _, row in df_cond.iterrows():
-            nombre = f"{row.get('apellido', '')}, {row.get('nombres', '')}".strip(", ")
-            ident = f"{nombre} (DNI {row.get('dni', '')})"
-            evaluar_fecha("Conductor", ident, "Licencia de Conducir", row.get("licencia_vencimiento"))
-            evaluar_fecha("Conductor", ident, "Carnét Manipulación Alimentos", row.get("carnet_manipulacion_vencimiento"))
-            evaluar_fecha("Conductor", ident, "Psicofísico", row.get("psico_vigencia"))
-            evaluar_fecha("Conductor", ident, "Libreta Sanitaria", row.get("libreta_sanitaria_vencimiento"))
-    except Exception as exc:
-        st.error(f"Error leyendo conductores para alertas: {exc}")
+        for _, r in df.iterrows():
+            rid = r.get("id")
+            etiqueta = str(r[etiqueta_col]) if etiqueta_col and pd.notna(r[etiqueta_col]) else f"ID {rid}"
 
-    try:
-        df_unid = db.listar_unidades(solo_activas=True)
-        for _, row in df_unid.iterrows():
-            ident = f"Unidad {row.get('dominio', '')} ({row.get('marca', '')} {row.get('modelo', '')})"
-            evaluar_fecha("Unidad", ident, "Seguro", row.get("vencimiento_seguro"))
-            evaluar_fecha("Unidad", ident, "RTO", row.get("vencimiento_rto"))
-            evaluar_fecha("Unidad", ident, "SENASA", row.get("vencimiento_senasa"))
+            for col in df.columns:
+                if col == "id":
+                    continue
+                es_fecha_col = (
+                    "venc" in col.lower()
+                    or "vto" in col.lower()
+                    or "fecha" in col.lower()
+                    or pd.api.types.is_datetime64_any_dtype(df[col])
+                )
+                if not es_fecha_col:
+                    continue
 
-            f_prog = row.get("alerta_prog_fecha")
-            detalle_prog = row.get("alerta_prog_detalle")
-            if f_prog is not None and not pd.isna(f_prog) and detalle_prog:
-                fp = f_prog.date() if hasattr(f_prog, "date") else f_prog
-                if fp <= hoy:
+                f = _parse_fecha(r[col])
+                if f is None:
+                    continue
+
+                dias_restantes = (f - hoy).days
+                if dias_restantes <= dias_aviso:
+                    estado = "VENCIDA" if dias_restantes < 0 else "POR VENCER"
                     alertas.append(
                         {
-                            "nivel": "PROGRAMADA",
-                            "dias": (fp - hoy).days,
-                            "entidad": "Unidad",
-                            "identificador": ident,
-                            "concepto": f"Alerta Programada: {detalle_prog}",
-                            "vence": fp.strftime("%d/%m/%Y"),
+                            "uid": f"{tabla_sql}:{rid}:{col}",
+                            "seccion": seccion_label,
+                            "tabla": tabla_sql,
+                            "id": rid,
+                            "registro": etiqueta,
+                            "campo": col,
+                            "fecha": f,
+                            "dias": dias_restantes,
+                            "estado": estado,
                         }
                     )
-    except Exception as exc:
-        st.error(f"Error leyendo unidades para alertas: {exc}")
 
-    orden = {"ROJO": 0, "PROGRAMADA": 1, "NARANJA": 2, "AMARILLO": 3}
-    alertas.sort(key=lambda x: (orden.get(x["nivel"], 9), x["dias"]))
+    alertas.sort(key=lambda x: x["dias"])
     return alertas
 
 
-def render_login():
-    aplicar_fondo_login()
-    _, col_centro, _ = st.columns([1, 1.3, 1])
-    with col_centro:
-        if RUTA_LOGO.exists():
-            st.image(str(RUTA_LOGO), width=160)
-        st.markdown("## Iniciar Sesión")
-        with st.form("form_login"):
-            usuario = st.text_input("Usuario")
-            password = st.text_input("Contraseña", type="password")
-            ingresar = st.form_submit_button("Entrar", use_container_width=True)
+# ---------------- LOGIN ----------------
 
-        if ingresar:
-            try:
-                sesion = auth_drive.autenticar_usuario(usuario, password)
-                if sesion:
-                    st.session_state["sesion"] = sesion
-                    st.session_state.setdefault("alertas_apagadas", False)
-                    st.rerun()
-                else:
-                    st.error("Usuario o contraseña inválidos.")
-            except Exception as exc:
-                st.error(f"No se pudo validar el acceso desde login.xlsx: {exc}")
+def pantalla_login():
+    st.title("🚚 Sistema de Gestión de Flota")
+    st.caption("Iniciá sesión para continuar.")
 
+    with st.form("form_login", clear_on_submit=False):
+        usuario = st.text_input("Usuario")
+        password = st.text_input("Contraseña", type="password")
+        enviar = st.form_submit_button("Ingresar", type="primary")
 
-def render_panel_alertas(hoy: date):
-    st.subheader("Alertas Vigentes")
-    if st.session_state.get("alertas_apagadas", False):
-        st.warning("Las alertas están actualmente APAGADAS.")
-        return
+    if enviar:
+        try:
+            sesion = autenticar_usuario(usuario, password)
+        except Exception as e:
+            st.error(f"Error al consultar credenciales en Google Drive: {e}")
+            return
 
-    alertas = calcular_alertas_vigentes(hoy)
-    if not alertas:
-        st.success("Sin alertas vigentes para la fecha de hoy.")
-        return
-
-    for item in alertas:
-        dias = item["dias"]
-        estado_txt = f"Vencido hace {abs(dias)}d" if dias < 0 else ("Vence hoy" if dias == 0 else f"En {dias} día(s)")
-        texto = f"**[{item['nivel']}]** {item['identificador']} — {item['concepto']} ({estado_txt}, vto. {item['vence']})"
-
-        if item["nivel"] == "ROJO":
-            st.error(texto)
-        elif item["nivel"] == "NARANJA":
-            st.warning(texto)
-        elif item["nivel"] == "AMARILLO":
-            st.info(texto)
+        if sesion:
+            st.session_state["sesion"] = sesion
+            st.session_state.setdefault("alertas_ocultas_sesion", set())
+            st.rerun()
         else:
-            st.warning(texto)
+            st.error("Usuario o contraseña incorrectos.")
 
 
-def render_menu_izquierdo(rol: str, hoy: date):
-    st.subheader("Menú de Base de Datos y Gestión")
+# ---------------- VISTA PRINCIPAL ----------------
 
-    st.session_state["alertas_apagadas"] = st.toggle(
-        "Apagar alertas",
-        value=st.session_state.get("alertas_apagadas", False),
-    )
-
-    opciones = ["Conductores", "Unidades", "Alerta Programada"]
-    if rol == "administrador":
-        opciones.extend(["Usuarios (login.xlsx)", "Registro de Alertas"])
-
-    modulo = st.selectbox("Sección", opciones)
-
-    if modulo == "Conductores":
-        st.markdown("#### Conductores")
-        try:
-            df_c = db.listar_conductores(solo_activos=True)
-            st.dataframe(df_c, use_container_width=True, hide_index=True)
-        except Exception as exc:
-            st.error(f"Error al cargar conductores: {exc}")
-
-        with st.form("form_nuevo_conductor"):
-            st.markdown("**Nuevo Conductor**")
-            c1, c2 = st.columns(2)
-            dni = c1.text_input("DNI*")
-            apellido = c2.text_input("Apellido*")
-            nombres = c1.text_input("Nombres*")
-            fecha_nac = c2.date_input("Fecha de Nacimiento*", value=date(1990, 1, 1))
-            localidad = c1.text_input("Localidad")
-            grupo_sang = c2.selectbox("Grupo y Factor Sanguíneo", ["", "0+", "0-", "A+", "A-", "B+", "B-", "AB+", "AB-"])
-
-            st.markdown("**Licencia de Conducir**")
-            lic_num = c1.text_input("Número Licencia*")
-            lic_clase = c2.text_input("Tipo / Clase*")
-            lic_otorg = c1.date_input("Fecha Otorgamiento*", value=hoy)
-            lic_venc = c2.date_input("Fecha Vencimiento*", value=hoy)
-
-            st.markdown("**Carnét Manipulación Alimentos**")
-            carnet_num = c1.text_input("Número Carnét")
-            carnet_venc = c2.date_input("Vencimiento Carnét", value=None)
-
-            st.markdown("**Psicofísico**")
-            psico_f_ex = c1.date_input("Fecha Examen", value=None)
-            psico_f_dic = c2.date_input("Fecha Dictamen", value=None)
-            psico_lentes = c1.selectbox("Visión (Lentes)", [False, True], format_func=lambda x: "SI" if x else "NO")
-            psico_audio = c2.selectbox("Audio (Audífonos)", [False, True], format_func=lambda x: "SI" if x else "NO")
-            psico_dict = c1.selectbox("Dictamen", ["", "APTO", "NO APTO"])
-            psico_vig = c2.date_input("Vigencia Psicofísico", value=None)
-
-            st.markdown("**Libreta Sanitaria**")
-            libreta_venc = st.date_input("Vencimiento Libreta Sanitaria", value=None)
-
-            guardar_c = st.form_submit_button("Guardar Conductor")
-
-        if guardar_c:
-            if not dni.strip() or not apellido.strip() or not nombres.strip() or not lic_num.strip() or not lic_clase.strip():
-                st.error("Completá los campos obligatorios marcados con *.")
-            elif lic_venc < lic_otorg:
-                st.error("La fecha de vencimiento de la licencia no puede ser anterior al otorgamiento.")
-            else:
-                datos = {
-                    "dni": dni.strip().upper(),
-                    "apellido": apellido.strip(),
-                    "nombres": nombres.strip(),
-                    "fecha_nacimiento": fecha_nac,
-                    "localidad": localidad.strip() or None,
-                    "grupo_factor_sanguineo": grupo_sang or None,
-                    "dni_pdf_ref": str(RUTA_VACIO_PDF),
-                    "licencia_numero": lic_num.strip(),
-                    "licencia_clase": lic_clase.strip().upper(),
-                    "licencia_otorgamiento": lic_otorg,
-                    "licencia_vencimiento": lic_venc,
-                    "licencia_pdf_ref": str(RUTA_VACIO_PDF),
-                    "carnet_manipulacion_numero": carnet_num.strip() or None,
-                    "carnet_manipulacion_vencimiento": carnet_venc,
-                    "carnet_manipulacion_pdf_ref": str(RUTA_VACIO_PDF),
-                    "psico_fecha_examen": psico_f_ex,
-                    "psico_fecha_dictamen": psico_f_dic,
-                    "psico_vision_lentes": psico_lentes,
-                    "psico_audio_audifonos": psico_audio,
-                    "psico_dictamen": psico_dict or None,
-                    "psico_vigencia": psico_vig,
-                    "psico_pdf_ref": str(RUTA_VACIO_PDF),
-                    "libreta_sanitaria_vencimiento": libreta_venc,
-                    "libreta_sanitaria_pdf_ref": str(RUTA_VACIO_PDF),
-                }
-                ok, msg = db.crear_conductor(datos)
-                if ok:
-                    st.success(msg)
-                    st.rerun()
-                else:
-                    st.error(msg)
-
-    elif modulo == "Unidades":
-        st.markdown("#### Unidades")
-        try:
-            df_u = db.listar_unidades(solo_activas=True)
-            st.dataframe(df_u, use_container_width=True, hide_index=True)
-        except Exception as exc:
-            st.error(f"Error al cargar unidades: {exc}")
-
-        with st.form("form_nueva_unidad"):
-            st.markdown("**Nueva Unidad**")
-            u1, u2 = st.columns(2)
-            dominio = u1.text_input("Dominio*")
-            marca = u2.text_input("Marca*")
-            modelo = u1.text_input("Modelo*")
-            anio = u2.number_input("Año*", min_value=1970, max_value=2100, value=2020, step=1)
-            vto_seguro = u1.date_input("Vencimiento Seguro*", value=hoy)
-            vto_rto = u2.date_input("Vencimiento RTO*", value=hoy)
-            vto_senasa = u1.date_input("Vencimiento SENASA", value=None)
-            guardar_u = st.form_submit_button("Guardar Unidad")
-
-        if guardar_u:
-            if not dominio.strip() or not marca.strip() or not modelo.strip():
-                st.error("Completá Dominio, Marca y Modelo.")
-            else:
-                datos_u = {
-                    "dominio": dominio.strip().replace(" ", "").upper(),
-                    "marca": marca.strip(),
-                    "modelo": modelo.strip(),
-                    "anio": int(anio),
-                    "vencimiento_seguro": vto_seguro,
-                    "seguro_pdf_ref": str(RUTA_VACIO_PDF),
-                    "vencimiento_rto": vto_rto,
-                    "rto_pdf_ref": str(RUTA_VACIO_PDF),
-                    "vencimiento_senasa": vto_senasa,
-                    "senasa_pdf_ref": str(RUTA_VACIO_PDF),
-                    "alerta_prog_fecha": None,
-                    "alerta_prog_detalle": None,
-                }
-                ok, msg = db.crear_unidad(datos_u)
-                if ok:
-                    st.success(msg)
-                    st.rerun()
-                else:
-                    st.error(msg)
-
-    elif modulo == "Alerta Programada":
-        st.markdown("#### Alerta Programada por Unidad")
-        try:
-            df_u = db.listar_unidades(solo_activas=True)
-            if df_u.empty:
-                st.info("No hay unidades cargadas todavía.")
-            else:
-                opciones_u = {f"{r['dominio']} - {r['marca']} {r['modelo']}": int(r["id"]) for _, r in df_u.iterrows()}
-                sel_label = st.selectbox("Seleccionar unidad", list(opciones_u.keys()))
-                unidad_id = opciones_u[sel_label]
-
-                with st.form("form_alerta_prog"):
-                    fecha_prog = st.date_input("Día del evento", value=hoy)
-                    detalle_prog = st.text_input("Detalle del evento")
-                    c_btn1, c_btn2 = st.columns(2)
-                    guardar_ap = c_btn1.form_submit_button("Guardar Alerta Programada")
-                    limpiar_ap = c_btn2.form_submit_button("Limpiar / Borrar")
-
-                if guardar_ap:
-                    if not detalle_prog.strip():
-                        st.error("Ingresá un detalle para la alerta programada.")
-                    else:
-                        ok, msg = db.cargar_alerta_programada(unidad_id, fecha_prog, detalle_prog.strip())
-                        st.success(msg) if ok else st.error(msg)
-                        if ok:
-                            st.rerun()
-
-                if limpiar_ap:
-                    ok, msg = db.cargar_alerta_programada(unidad_id, None, None)
-                    st.success("Alerta programada eliminada.") if ok else st.error(msg)
-                    if ok:
-                        st.rerun()
-        except Exception as exc:
-            st.error(f"Error gestionando alerta programada: {exc}")
-
-    elif modulo == "Usuarios (login.xlsx)" and rol == "administrador":
-        st.markdown("#### Usuarios (`login.xlsx`)")
-        try:
-            df_usr = auth_drive.cargar_credenciales()
-            st.dataframe(df_usr[["usuario"]], use_container_width=True, hide_index=True)
-        except Exception as exc:
-            st.error(f"Error leyendo login.xlsx: {exc}")
-
-    elif modulo == "Registro de Alertas" and rol == "administrador":
-        st.markdown("#### Registro de Alertas Enviadas")
-        try:
-            df_hist = db.listar_historial_alertas()
-            st.dataframe(df_hist, use_container_width=True, hide_index=True)
-        except Exception as exc:
-            st.error(f"Error leyendo historial_alertas: {exc}")
-
-
-def render_principal():
+def app_principal():
     sesion = st.session_state["sesion"]
-    hoy = date.today()
+    rol = sesion.get("rol", "usuario")
+    usuario = sesion.get("usuario", "")
 
-    top_izq, top_der = st.columns([4, 1])
-    with top_izq:
-        st.caption(f"Usuario: **{sesion['usuario']}** · Perfil: **{sesion['rol'].upper()}**")
-    with top_der:
+    st.session_state.setdefault("alertas_ocultas_sesion", set())
+    st.session_state.setdefault("confirmar_apagar_individual", False)
+
+    # Barra superior compacta
+    c_top1, c_top2 = st.columns([4, 1])
+    with c_top1:
+        st.markdown(f"### 🚚 Gestión de Flota — `{usuario}` (`{rol}`)")
+    with c_top2:
         if st.button("Cerrar sesión", use_container_width=True):
-            st.session_state.pop("sesion", None)
+            st.session_state.clear()
             st.rerun()
 
-    col_izq, col_der = st.columns([1.3, 1], gap="large")
-    with col_izq:
-        render_menu_izquierdo(sesion["rol"], hoy)
-    with col_der:
-        render_panel_alertas(hoy)
+    # Cargar tablas de Supabase
+    try:
+        df_conductores = leer_tabla("conductores")
+        df_unidades = leer_tabla("unidades")
+    except Exception as e:
+        st.error(f"Error al leer tablas desde Supabase: {e}")
+        return
 
-    render_membrete()
+    todas_alertas = construir_alertas(df_conductores, df_unidades, dias_aviso=30)
+    alertas_visibles = [
+        a for a in todas_alertas if a["uid"] not in st.session_state["alertas_ocultas_sesion"]
+    ]
+
+    col_izq, col_der = st.columns([1.45, 1], gap="large")
+
+    # ==================== COLUMNA IZQUIERDA ====================
+    with col_izq:
+        # 1. Apagar alertas (todas visualmente / una por una permanente a NULL)
+        st.markdown("#### 🔕 Apagar Alertas")
+        b_all1, b_all2 = st.columns([1, 1])
+        with b_all1:
+            if st.button("Apagar todas (solo vista)", use_container_width=True):
+                for a in todas_alertas:
+                    st.session_state["alertas_ocultas_sesion"].add(a["uid"])
+                st.session_state["confirmar_apagar_individual"] = False
+                st.rerun()
+        with b_all2:
+            if st.button("Restaurar alertas ocultas", use_container_width=True):
+                st.session_state["alertas_ocultas_sesion"].clear()
+                st.session_state["confirmar_apagar_individual"] = False
+                st.rerun()
+
+        if todas_alertas:
+            opciones_alerta = {
+                f"[{a['seccion']}] {a['registro']} — {a['campo']} ({a['fecha']} | {a['estado']})": a
+                for a in todas_alertas
+            }
+            sel_alerta_label = st.selectbox(
+                "Apagar una alerta específica (deja la fecha en NULL de forma permanente)",
+                options=list(opciones_alerta.keys()),
+                key="sel_alerta_individual",
+            )
+            alerta_elegida = opciones_alerta[sel_alerta_label]
+
+            if st.button("⚠️ Apagar esta alerta (poner fecha en NULL)", use_container_width=True):
+                st.session_state["confirmar_apagar_individual"] = True
+
+            if st.session_state["confirmar_apagar_individual"]:
+                st.warning(
+                    f"**Acción permanente:** se borrará la fecha de **`{alerta_elegida['campo']}`** "
+                    f"(actualmente `{alerta_elegida['fecha']}`) en **`{alerta_elegida['tabla']}`** "
+                    f"para **`{alerta_elegida['registro']}`** (`id = {alerta_elegida['id']}`), dejándola en `NULL`."
+                )
+                c_conf1, c_conf2 = st.columns(2)
+                with c_conf1:
+                    if st.button("✅ Confirmar apagado permanente", type="primary", use_container_width=True):
+                        try:
+                            poner_fecha_en_null(
+                                alerta_elegida["tabla"],
+                                alerta_elegida["id"],
+                                alerta_elegida["campo"],
+                            )
+                            st.session_state["alertas_ocultas_sesion"].discard(alerta_elegida["uid"])
+                            st.session_state["confirmar_apagar_individual"] = False
+                            st.success("Fecha actualizada a NULL en Supabase.")
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"No se pudo poner la fecha en NULL: {e}")
+                with c_conf2:
+                    if st.button("Cancelar", use_container_width=True):
+                        st.session_state["confirmar_apagar_individual"] = False
+                        st.rerun()
+        else:
+            st.caption("No hay alertas activas para apagar.")
+
+        st.divider()
+
+        # 2. SECCION destacada
+        st.markdown("### 📂 SECCIÓN")
+        seccion_activa = st.radio(
+            "Elegí la sección de trabajo:",
+            options=list(TABLAS.keys()),
+            horizontal=True,
+            label_visibility="collapsed",
+        )
+        tabla_activa = TABLAS[seccion_activa]
+        df_actual = df_conductores if tabla_activa == "conductores" else df_unidades
+
+        # 3. Tabla de la sección con edición directa
+        st.markdown(f"#### 📋 Base de datos — {seccion_activa}")
+        st.caption("Podés editar campos directamente en la tabla y guardar los cambios.")
+
+        disabled_cols = ["id"] if "id" in df_actual.columns else []
+        df_editado = st.data_editor(
+            df_actual,
+            use_container_width=True,
+            hide_index=True,
+            disabled=disabled_cols,
+            key=f"editor_{tabla_activa}",
+        )
+
+        if st.button("💾 Guardar cambios de la grilla", use_container_width=True):
+            try:
+                n = guardar_cambios_grilla(tabla_activa, df_actual, df_editado)
+                if n > 0:
+                    st.success(f"Se guardaron cambios en {n} registro(s) de `{tabla_activa}`.")
+                    st.rerun()
+                else:
+                    st.info("No detecté modificaciones en la grilla.")
+            except Exception as e:
+                st.error(f"Error al guardar cambios en la grilla: {e}")
+
+        st.divider()
+
+        # 4. Menú de Alta, Baja y Modificación
+        st.markdown("#### 🛠️ Menú de Registros: Alta, Baja y Modificación")
+        accion = st.segmented_control(
+            "Acción sobre registros",
+            options=["Alta", "Baja", "Modificación"],
+            default="Alta",
+            label_visibility="collapsed",
+        )
+
+        campos_editables = [c for c in df_actual.columns if c != "id"]
+
+        if accion == "Alta":
+            with st.form(f"form_alta_{tabla_activa}", clear_on_submit=True):
+                valores_nuevos = {}
+                for col in campos_editables:
+                    es_fecha = (
+                        "venc" in col.lower()
+                        or "vto" in col.lower()
+                        or "fecha" in col.lower()
+                        or pd.api.types.is_datetime64_any_dtype(df_actual[col])
+                    )
+                    if es_fecha:
+                        usar_fecha = st.checkbox(f"Cargar fecha en `{col}`", value=False, key=f"chk_{tabla_activa}_{col}")
+                        f_val = st.date_input(f"Valor `{col}`", value=date.today(), key=f"dt_{tabla_activa}_{col}")
+                        valores_nuevos[col] = f_val.isoformat() if usar_fecha else None
+                    elif pd.api.types.is_integer_dtype(df_actual[col]):
+                        valores_nuevos[col] = st.number_input(col, step=1, value=0, key=f"num_{tabla_activa}_{col}")
+                    else:
+                        txt = st.text_input(col, value="", key=f"txt_{tabla_activa}_{col}").strip()
+                        valores_nuevos[col] = txt if txt != "" else None
+
+                if st.form_submit_button("➕ Dar de alta", type="primary"):
+                    try:
+                        insertar_registro(tabla_activa, valores_nuevos)
+                        st.success(f"Registro agregado en `{tabla_activa}`.")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Error al dar de alta: {e}")
+
+        elif accion == "Modificación":
+            if df_actual.empty or "id" not in df_actual.columns:
+                st.info("No hay registros disponibles para modificar.")
+            else:
+                ids_disp = df_actual["id"].tolist()
+                id_sel = st.selectbox("Seleccioná el ID a modificar", options=ids_disp, key=f"mod_id_{tabla_activa}")
+                fila_orig = df_actual[df_actual["id"] == id_sel].iloc[0]
+
+                with st.form(f"form_mod_{tabla_activa}"):
+                    valores_mod = {}
+                    for col in campos_editables:
+                        actual_val = fila_orig[col]
+                        es_fecha = (
+                            "venc" in col.lower()
+                            or "vto" in col.lower()
+                            or "fecha" in col.lower()
+                            or pd.api.types.is_datetime64_any_dtype(df_actual[col])
+                        )
+                        if es_fecha:
+                            parsed = _parse_fecha(actual_val)
+                            mantener_null = st.checkbox(
+                                f"Dejar `{col}` en NULL",
+                                value=(parsed is None),
+                                key=f"mod_null_{tabla_activa}_{col}",
+                            )
+                            f_mod = st.date_input(
+                                f"Fecha `{col}`",
+                                value=parsed or date.today(),
+                                key=f"mod_dt_{tabla_activa}_{col}",
+                            )
+                            valores_mod[col] = None if mantener_null else f_mod.isoformat()
+                        elif pd.api.types.is_integer_dtype(df_actual[col]):
+                            base_int = 0 if pd.isna(actual_val) else int(actual_val)
+                            valores_mod[col] = st.number_input(col, step=1, value=base_int, key=f"mod_num_{tabla_activa}_{col}")
+                        else:
+                            base_str = "" if pd.isna(actual_val) else str(actual_val)
+                            nuevo_str = st.text_input(col, value=base_str, key=f"mod_txt_{tabla_activa}_{col}").strip()
+                            valores_mod[col] = nuevo_str if nuevo_str != "" else None
+
+                    if st.form_submit_button("✏️ Guardar modificación", type="primary"):
+                        try:
+                            actualizar_registro(tabla_activa, id_sel, valores_mod)
+                            st.success(f"Registro `id={id_sel}` actualizado en `{tabla_activa}`.")
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"Error al modificar: {e}")
+
+        elif accion == "Baja":
+            if df_actual.empty or "id" not in df_actual.columns:
+                st.info("No hay registros disponibles para dar de baja.")
+            else:
+                ids_baja = df_actual["id"].tolist()
+                id_baja = st.selectbox("Seleccioná el ID a dar de baja", options=ids_baja, key=f"baja_id_{tabla_activa}")
+                st.warning(f"Vas a eliminar permanentemente el registro `id = {id_baja}` de `{tabla_activa}`.")
+                if st.button("🗑️ Confirmar baja", type="primary", key=f"btn_conf_baja_{tabla_activa}"):
+                    try:
+                        eliminar_registro(tabla_activa, id_baja)
+                        st.success(f"Registro `id={id_baja}` eliminado de `{tabla_activa}`.")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Error al dar de baja: {e}")
+
+    # ==================== COLUMNA DERECHA (ALERTAS) ====================
+    with col_der:
+        st.markdown("### 🚨 Alertas")
+        if not alertas_visibles:
+            st.success("Sin alertas visibles por el momento.")
+        else:
+            for a in alertas_visibles:
+                if a["dias"] < 0:
+                    st.error(
+                        f"**{a['estado']}** ({abs(a['dias'])} días) — **{a['seccion']}**: "
+                        f"{a['registro']} | `{a['campo']}` → `{a['fecha']}`"
+                    )
+                else:
+                    st.warning(
+                        f"**{a['estado']}** (en {a['dias']} días) — **{a['seccion']}**: "
+                        f"{a['registro']} | `{a['campo']}` → `{a['fecha']}`"
+                    )
 
 
 if "sesion" not in st.session_state:
-    render_login()
-    render_membrete()
+    pantalla_login()
 else:
-    render_principal()
+    app_principal()
