@@ -1,4 +1,5 @@
 # app.py
+import base64
 from datetime import date, datetime
 import re
 import urllib.error
@@ -21,6 +22,8 @@ TABLAS = {
 
 BUCKET_STORAGE = "documentos_flota"
 PDF_POR_DEFECTO = f"{BUCKET_STORAGE}/vacio.pdf"
+ARCHIVO_LOGO = "logo.png"
+ARCHIVO_FONDO = "fondoapp.jpeg"
 
 CARPETA_STORAGE_POR_TABLA = {
     "conductores": "CONDUCTORES",
@@ -68,64 +71,6 @@ OPCIONES_BINARIAS_POR_COLUMNA = {
 }
 
 
-# ---------------- RECURSOS DE MARCA (SUPABASE STORAGE) ----------------
-
-def _obtener_url_publica(archivo_nombre: str) -> str:
-    """Genera la URL pública de un archivo en el bucket documentos_flota."""
-    supa_url = st.secrets.get("SUPABASE_URL", "").strip().rstrip("/")
-    if not supa_url:
-        db_url = st.secrets.get("DATABASE_URL", "").strip()
-        m = re.search(r"@db\.([a-z0-9]+)\.supabase\.co", db_url)
-        if m:
-            supa_url = f"https://{m.group(1)}.supabase.co"
-    return f"{supa_url}/storage/v1/object/public/{BUCKET_STORAGE}/{archivo_nombre}"
-
-
-URL_LOGO = _obtener_url_publica("logo.png")
-URL_FONDO = _obtener_url_publica("fondoapp.jpeg")
-
-
-# ---------------- ESTILOS VISUALES ----------------
-
-def aplicar_estilos_marca(con_fondo: bool = False):
-    """Aplica el fondo temático, tipografía y estilos de alerta de FRIOSAR."""
-    # Estilo de error en campos
-    st.markdown(
-        """
-        <style>
-        div[data-testid="stTextInput"]:has(input[aria-invalid="true"]) input,
-        div[data-testid="stNumberInput"]:has(input[aria-invalid="true"]) input,
-        div[data-testid="stDateInput"]:has(input[aria-invalid="true"]) input {
-            border: 2px solid #dc2626 !important;
-            background-color: #fef2f2 !important;
-        }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    if con_fondo:
-        # Fondo temático sutil integrado con CSS
-        st.markdown(
-            f"""
-            <style>
-            .stApp {{
-                background-image: linear-gradient(rgba(244, 247, 252, 0.92), rgba(244, 247, 252, 0.92)), url("{URL_FONDO}");
-                background-size: cover;
-                background-position: center;
-                background-attachment: fixed;
-            }}
-            </style>
-            """,
-            unsafe_allow_html=True,
-        )
-
-
-def _marcar_error(campos_error: set[str], errores_por_campo: dict[str, list[str]], col: str, msg: str) -> None:
-    campos_error.add(col)
-    errores_por_campo.setdefault(col, []).append(msg)
-
-
 # ---------------- CONEXIÓN Y CONSULTAS A SUPABASE ----------------
 
 def _get_conn():
@@ -159,6 +104,69 @@ def _get_storage_config() -> tuple[str, str]:
         raise ValueError("Falta SUPABASE_KEY en los Secrets de Streamlit.")
 
     return supa_url, supa_key
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def descargar_recurso_storage(archivo_nombre: str) -> bytes | None:
+    """Descarga un archivo de Supabase Storage usando la API key configurada."""
+    try:
+        supa_url, supa_key = _get_storage_config()
+        endpoint = f"{supa_url}/storage/v1/object/{BUCKET_STORAGE}/{archivo_nombre}"
+        req = urllib.request.Request(
+            endpoint,
+            method="GET",
+            headers={
+                "Authorization": f"Bearer {supa_key}",
+                "apikey": supa_key,
+            },
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.read()
+    except Exception:
+        return None
+
+
+LOGO_BYTES = descargar_recurso_storage(ARCHIVO_LOGO)
+FONDO_BYTES = descargar_recurso_storage(ARCHIVO_FONDO)
+
+
+# ---------------- ESTILOS VISUALES ----------------
+
+def aplicar_estilos_marca(con_fondo: bool = False):
+    st.markdown(
+        """
+        <style>
+        div[data-testid="stTextInput"]:has(input[aria-invalid="true"]) input,
+        div[data-testid="stNumberInput"]:has(input[aria-invalid="true"]) input,
+        div[data-testid="stDateInput"]:has(input[aria-invalid="true"]) input {
+            border: 2px solid #dc2626 !important;
+            background-color: #fef2f2 !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    if con_fondo and FONDO_BYTES:
+        b64_fondo = base64.b64encode(FONDO_BYTES).decode()
+        st.markdown(
+            f"""
+            <style>
+            .stApp {{
+                background-image: linear-gradient(rgba(244, 247, 252, 0.92), rgba(244, 247, 252, 0.92)), url("data:image/jpeg;base64,{b64_fondo}");
+                background-size: cover;
+                background-position: center;
+                background-attachment: fixed;
+            }}
+            </style>
+            """,
+            unsafe_allow_html=True,
+        )
+
+
+def _marcar_error(campos_error: set[str], errores_por_campo: dict[str, list[str]], col: str, msg: str) -> None:
+    campos_error.add(col)
+    errores_por_campo.setdefault(col, []).append(msg)
 
 
 def _sanitizar_nombre_archivo(nombre: str) -> str:
@@ -544,6 +552,21 @@ def _etiqueta_alerta_fila(tabla_sql: str, row: pd.Series) -> str:
     return f"ID {rid}"
 
 
+def _clasificar_alerta(dias_restantes: int) -> tuple[str, str]:
+    """Devuelve (nivel_color, estado_texto):
+    - menos de 10 días (incluye vencidas): 'rojo'
+    - entre 10 y 20 días: 'amarillo'
+    - entre 20 y 30 días: 'verde'
+    """
+    if dias_restantes < 0:
+        return "rojo", "VENCIDA"
+    if dias_restantes < 10:
+        return "rojo", "CRÍTICA (<10d)"
+    if dias_restantes <= 20:
+        return "amarillo", "ATENCIÓN (10-20d)"
+    return "verde", "EN RANGO (20-30d)"
+
+
 def construir_alertas(df_cond: pd.DataFrame, df_unid: pd.DataFrame, dias_aviso: int = 30) -> list[dict]:
     hoy = date.today()
     alertas = []
@@ -573,7 +596,7 @@ def construir_alertas(df_cond: pd.DataFrame, df_unid: pd.DataFrame, dias_aviso: 
 
                 dias_restantes = (f - hoy).days
                 if dias_restantes <= dias_aviso:
-                    estado = "VENCIDA" if dias_restantes < 0 else "POR VENCER"
+                    nivel, estado = _clasificar_alerta(dias_restantes)
                     alertas.append(
                         {
                             "uid": f"{tabla_sql}:{rid}:{col}",
@@ -585,6 +608,7 @@ def construir_alertas(df_cond: pd.DataFrame, df_unid: pd.DataFrame, dias_aviso: 
                             "fecha": f,
                             "fecha_ar": _formatear_fecha_ar(f),
                             "dias": dias_restantes,
+                            "nivel": nivel,
                             "estado": estado,
                         }
                     )
@@ -602,8 +626,8 @@ def pantalla_login():
 
     with c_log_cen:
         st.markdown("<br><br>", unsafe_allow_html=True)
-        # Mostrar logo centrado
-        st.image(URL_LOGO, use_container_width=True)
+        if LOGO_BYTES:
+            st.image(LOGO_BYTES, use_container_width=True)
 
         st.markdown(
             """
@@ -652,10 +676,10 @@ def app_principal():
     st.session_state.setdefault("errores_alta_campos", {})
     st.session_state.setdefault("errores_mod_campos", {})
 
-    # Barra superior con logo de FRIOSAR
     c_top_logo, c_top_tit, c_top_btn = st.columns([0.6, 3.4, 1])
     with c_top_logo:
-        st.image(URL_LOGO, width=65)
+        if LOGO_BYTES:
+            st.image(LOGO_BYTES, width=65)
     with c_top_tit:
         st.markdown(
             f"""
@@ -841,7 +865,7 @@ def app_principal():
 
                 g = st.session_state["alta_gen"]
                 errores_previos: dict[str, list[str]] = st.session_state.get("errores_alta_campos", {})
-                _aplicar_estilos_error(set(errores_previos.keys()))
+                aplicar_estilos_marca(con_fondo=True)
 
                 valores_nuevos = {}
                 archivos_pdf_alta = {}
@@ -1045,7 +1069,7 @@ def app_principal():
                 fila_orig = df_actual[df_actual["id"] == id_sel].iloc[0]
 
                 errores_previos_mod: dict[str, list[str]] = st.session_state.get("errores_mod_campos", {})
-                _aplicar_estilos_error(set(errores_previos_mod.keys()))
+                aplicar_estilos_marca(con_fondo=True)
 
                 valores_mod = {}
                 archivos_pdf_mod = {}
@@ -1276,20 +1300,30 @@ def app_principal():
     # ==================== COLUMNA DERECHA (ALERTAS) ====================
     with col_der:
         st.markdown("### 🚨 Alertas")
+        st.caption("🟢 21 a 30 días | 🟡 10 a 20 días | 🔴 Menos de 10 días o vencidas")
         if not alertas_visibles:
             st.success("Sin alertas visibles por el momento.")
         else:
             for a in alertas_visibles:
-                if a["dias"] < 0:
-                    st.error(
-                        f"**{a['estado']}** ({abs(a['dias'])} días) — **{a['seccion']}**: "
-                        f"{a['registro']} | `{a['campo']}` → `{a['fecha_ar']}`"
-                    )
+                dias = a["dias"]
+                if dias < 0:
+                    detalle_tiempo = f"vencida hace {abs(dias)} días"
+                elif dias == 0:
+                    detalle_tiempo = "vence hoy"
                 else:
-                    st.warning(
-                        f"**{a['estado']}** (en {a['dias']} días) — **{a['seccion']}**: "
-                        f"{a['registro']} | `{a['campo']}` → `{a['fecha_ar']}`"
-                    )
+                    detalle_tiempo = f"en {dias} días"
+
+                texto = (
+                    f"**{a['estado']}** ({detalle_tiempo}) — **{a['seccion']}**: "
+                    f"{a['registro']} | `{a['campo']}` → `{a['fecha_ar']}`"
+                )
+
+                if a["nivel"] == "rojo":
+                    st.error(texto)
+                elif a["nivel"] == "amarillo":
+                    st.warning(texto)
+                else:
+                    st.success(texto)
 
 
 if "sesion" not in st.session_state:
