@@ -47,7 +47,7 @@ CAMPOS_RESUMEN_POR_TABLA = {
 }
 
 CAMPOS_OBLIGATORIOS_POR_TABLA = {
-    "conductores": {"nombre", "apellido", "dni"},
+    "conductores": {"nombre", "apellido", "dni", "psico_vigencia"},
     "unidades": {"dominio", "patente", "marca", "modelo", "anio", "año"},
 }
 
@@ -56,6 +56,32 @@ OPCIONES_BINARIAS_POR_COLUMNA = {
     "psico_apto": ["Apto", "No apto"],
     "habilitado": ["Habilitado", "No habilitado"],
 }
+
+
+# ---------------- ESTILOS PARA CAMPOS CON ERROR ----------------
+
+def _aplicar_estilos_error(campos_error: set[str]) -> None:
+    if not campos_error:
+        return
+    # Resalta contenedores y etiquetas que contengan el nombre del campo con error
+    st.markdown(
+        """
+        <style>
+        div[data-testid="stTextInput"]:has(input[aria-invalid="true"]) input,
+        div[data-testid="stNumberInput"]:has(input[aria-invalid="true"]) input,
+        div[data-testid="stDateInput"]:has(input[aria-invalid="true"]) input {
+            border: 2px solid #dc2626 !important;
+            background-color: #fef2f2 !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def _marcar_error(campos_error: set[str], errores_por_campo: dict[str, list[str]], col: str, msg: str) -> None:
+    campos_error.add(col)
+    errores_por_campo.setdefault(col, []).append(msg)
 
 
 # ---------------- CONEXIÓN Y CONSULTAS A SUPABASE ----------------
@@ -172,8 +198,12 @@ def obtener_esquema_columnas(tabla: str) -> dict[str, dict]:
     return esquema
 
 
-def _validar_longitudes(datos: dict, esquema: dict[str, dict]) -> list[str]:
-    errores = []
+def _validar_longitudes(
+    datos: dict,
+    esquema: dict[str, dict],
+    campos_error: set[str],
+    errores_por_campo: dict[str, list[str]],
+) -> None:
     for col, val in datos.items():
         if val is None or isinstance(val, bool) or col not in esquema:
             continue
@@ -182,10 +212,12 @@ def _validar_longitudes(datos: dict, esquema: dict[str, dict]) -> list[str]:
             continue
         texto = str(val)
         if len(texto) > max_len:
-            errores.append(
-                f"El campo `{col}` admite máximo **{max_len}** caracteres y tiene **{len(texto)}** (`{texto[:40]}...`)."
+            _marcar_error(
+                campos_error,
+                errores_por_campo,
+                col,
+                f"Admite máximo **{max_len}** caracteres y tiene **{len(texto)}**.",
             )
-    return errores
 
 
 def _limpiar_cache_datos():
@@ -281,10 +313,22 @@ def _parse_fecha(val):
         return val.date()
     if isinstance(val, date):
         return val
+    s = str(val).strip()
+    # Priorizar formato argentino DD/MM/YYYY
+    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s[:10], fmt).date()
+        except ValueError:
+            continue
     try:
-        return pd.to_datetime(val).date()
+        return pd.to_datetime(s, dayfirst=True).date()
     except Exception:
         return None
+
+
+def _formatear_fecha_ar(val) -> str:
+    f = _parse_fecha(val)
+    return f.strftime("%d/%m/%Y") if f else "Sin fecha"
 
 
 def _fecha_por_defecto(col: str, valor_actual=None) -> date:
@@ -295,6 +339,15 @@ def _fecha_por_defecto(col: str, valor_actual=None) -> date:
         return date(1985, 1, 1)
     hoy = date.today()
     return min(max(hoy, FECHA_MIN), FECHA_MAX)
+
+
+def _es_columna_fecha(df: pd.DataFrame, col: str) -> bool:
+    c = col.lower()
+    if any(k in c for k in ("venc", "vto", "fecha", "nac", "vigencia")):
+        return True
+    if col in df.columns and pd.api.types.is_datetime64_any_dtype(df[col]):
+        return True
+    return False
 
 
 def _es_columna_obligatoria(tabla: str, col: str, esquema: dict[str, dict] | None = None) -> bool:
@@ -414,6 +467,7 @@ def construir_alertas(df_cond: pd.DataFrame, df_unid: pd.DataFrame, dias_aviso: 
                             "registro": etiqueta,
                             "campo": col,
                             "fecha": f,
+                            "fecha_ar": _formatear_fecha_ar(f),
                             "dias": dias_restantes,
                             "estado": estado,
                         }
@@ -461,6 +515,8 @@ def app_principal():
     st.session_state.setdefault("alta_habilitada", False)
     st.session_state.setdefault("baja_paso_2", None)
     st.session_state.setdefault("alta_gen", 0)
+    st.session_state.setdefault("errores_alta_campos", {})
+    st.session_state.setdefault("errores_mod_campos", {})
 
     # Barra superior compacta
     c_top1, c_top2 = st.columns([4, 1])
@@ -488,7 +544,7 @@ def app_principal():
 
     # ==================== COLUMNA IZQUIERDA ====================
     with col_izq:
-        # 1. Apagar alertas (todas visualmente / una por una permanente a NULL)
+        # 1. Apagar alertas
         st.markdown("#### 🔕 Apagar Alertas")
         b_all1, b_all2 = st.columns([1, 1])
         with b_all1:
@@ -505,7 +561,7 @@ def app_principal():
 
         if todas_alertas:
             opciones_alerta = {
-                f"[{a['seccion']}] {a['registro']} — {a['campo']} ({a['fecha']} | {a['estado']})": a
+                f"[{a['seccion']}] {a['registro']} — {a['campo']} ({a['fecha_ar']} | {a['estado']})": a
                 for a in todas_alertas
             }
             sel_alerta_label = st.selectbox(
@@ -521,7 +577,7 @@ def app_principal():
             if st.session_state["confirmar_apagar_individual"]:
                 st.warning(
                     f"**Acción permanente:** se borrará la fecha de **`{alerta_elegida['campo']}`** "
-                    f"(actualmente `{alerta_elegida['fecha']}`) en **`{alerta_elegida['tabla']}`** "
+                    f"(actualmente `{alerta_elegida['fecha_ar']}`) en **`{alerta_elegida['tabla']}`** "
                     f"para **`{alerta_elegida['registro']}`** (`id = {alerta_elegida['id']}`), dejándola en `NULL`."
                 )
                 c_conf1, c_conf2 = st.columns(2)
@@ -567,7 +623,7 @@ def app_principal():
 
         # 3. Tabla de la sección con edición directa
         st.markdown(f"#### 📋 Base de datos — {seccion_activa}")
-        st.caption("Podés editar campos directamente en la tabla y guardar los cambios.")
+        st.caption("Podés editar campos directamente en la tabla y guardar los cambios. Fechas en formato `DD/MM/YYYY`.")
 
         disabled_cols = ["id"] if "id" in df_actual.columns else []
         df_editado = st.data_editor(
@@ -602,62 +658,76 @@ def app_principal():
 
         if accion != "Alta":
             st.session_state["alta_habilitada"] = False
+            st.session_state["errores_alta_campos"] = {}
         if accion != "Baja":
             st.session_state["baja_paso_2"] = None
+        if accion != "Modificación":
+            st.session_state["errores_mod_campos"] = {}
 
-        campos_editables = [c for c in df_actual.columns if c != "id"]
+        # Deduplicar columnas para evitar campos repetidos como psico_dictamen
+        campos_editables = list(dict.fromkeys(c for c in df_actual.columns if c != "id"))
 
         # --- ALTA ---
         if accion == "Alta":
             if not st.session_state["alta_habilitada"]:
                 if st.button("➕ Alta", type="primary", key=f"btn_abrir_alta_{tabla_activa}"):
                     st.session_state["alta_habilitada"] = True
+                    st.session_state["errores_alta_campos"] = {}
                     st.rerun()
             else:
                 c_al_top1, c_al_top2, c_al_top3 = st.columns([2.5, 1, 1])
                 with c_al_top1:
                     st.caption(
                         f"Nuevo registro en **{seccion_activa}** (`{tabla_activa}`) — "
-                        f"**`*` = Obligatorio** | sin `*` = Opcional (fechas opcionales quedan en `NULL` salvo que actives cargar fecha)"
+                        f"**`*` = Obligatorio** | sin `*` = Opcional | Fechas en `DD/MM/YYYY`"
                     )
                 with c_al_top2:
                     if st.button("Limpiar", key=f"btn_limpiar_alta_{tabla_activa}", use_container_width=True):
                         st.session_state["alta_gen"] += 1
+                        st.session_state["errores_alta_campos"] = {}
                         st.rerun()
                 with c_al_top3:
                     if st.button("Cerrar", key=f"btn_cerrar_alta_{tabla_activa}", use_container_width=True):
                         st.session_state["alta_habilitada"] = False
+                        st.session_state["errores_alta_campos"] = {}
                         st.rerun()
 
                 g = st.session_state["alta_gen"]
+                errores_previos: dict[str, list[str]] = st.session_state.get("errores_alta_campos", {})
+                _aplicar_estilos_error(set(errores_previos.keys()))
+
                 valores_nuevos = {}
                 archivos_pdf_alta = {}
-                obligatorios_faltantes = []
-                errores_validacion = []
+                campos_error_actual: set[str] = set()
+                errores_por_campo_actual: dict[str, list[str]] = {}
 
                 for col in campos_editables:
                     oblig = _es_columna_obligatoria(tabla_activa, col, esquema_col)
-                    marca = "🔴 * (Obligatorio)" if oblig else "⚪ (Opcional)"
                     max_l = esquema_col.get(col, {}).get("max_len")
                     tope_txt = f" [máx. {max_l}]" if max_l else ""
-                    label_col = f"{col}{tope_txt} — {marca}"
+                    tiene_err = col in errores_previos
 
-                    es_fecha = (
-                        "venc" in col.lower()
-                        or "vto" in col.lower()
-                        or "fecha" in col.lower()
-                        or "nac" in col.lower()
-                        or pd.api.types.is_datetime64_any_dtype(df_actual[col])
-                    )
+                    icono_estado = "🚨 ERROR" if tiene_err else ("🔴 *" if oblig else "⚪")
+                    tipo_txt = "Obligatorio" if oblig else "Opcional"
+                    label_col = f"{col}{tope_txt} — {icono_estado} ({tipo_txt})"
+
+                    es_fecha = _es_columna_fecha(df_actual, col)
                     opts_bin = _opciones_binarias_para_columna(df_actual, col, oblig, esquema_col)
 
                     if _es_columna_pdf(col):
                         subido = st.file_uploader(
-                            f"{col}{tope_txt} — ⚪ (Archivo PDF opcional que podés subir a `{BUCKET_STORAGE}/{carpeta_activa}`)",
+                            f"{col}{tope_txt} — {icono_estado} ({tipo_txt} · PDF → `{BUCKET_STORAGE}/{carpeta_activa}`)",
                             type=["pdf"],
                             key=f"alta_pdf_{tabla_activa}_{g}_{col}",
                         )
                         archivos_pdf_alta[col] = subido
+                        if oblig and subido is None:
+                            _marcar_error(
+                                campos_error_actual,
+                                errores_por_campo_actual,
+                                col,
+                                "Campo PDF obligatorio: adjuntá el archivo.",
+                            )
                         valores_nuevos[col] = None
 
                     elif opts_bin is not None:
@@ -670,32 +740,39 @@ def app_principal():
                         if elegido == "— Sin definir —":
                             valores_nuevos[col] = None
                             if oblig:
-                                obligatorios_faltantes.append(col)
+                                _marcar_error(
+                                    campos_error_actual,
+                                    errores_por_campo_actual,
+                                    col,
+                                    "Campo obligatorio sin seleccionar.",
+                                )
                         else:
                             valores_nuevos[col] = elegido
 
                     elif es_fecha:
                         if oblig:
                             f_val = st.date_input(
-                                f"{col} — 🔴 * (Obligatorio)",
+                                f"{col} — {icono_estado} (Obligatorio · DD/MM/YYYY)",
                                 value=_fecha_por_defecto(col),
                                 min_value=FECHA_MIN,
                                 max_value=FECHA_MAX,
+                                format="DD/MM/YYYY",
                                 key=f"alta_dt_oblig_{tabla_activa}_{g}_{col}",
                             )
                             valores_nuevos[col] = f_val.isoformat()
                         else:
                             cargar_fecha = st.checkbox(
-                                f"Cargar fecha en `{col}` (Opcional — sin marcar queda en NULL)",
+                                f"Cargar fecha en `{col}` ({icono_estado} Opcional — sin marcar queda en NULL)",
                                 value=False,
                                 key=f"alta_chk_opt_{tabla_activa}_{g}_{col}",
                             )
                             if cargar_fecha:
                                 f_val = st.date_input(
-                                    f"Fecha `{col}`",
+                                    f"Fecha `{col}` (DD/MM/YYYY)",
                                     value=_fecha_por_defecto(col),
                                     min_value=FECHA_MIN,
                                     max_value=FECHA_MAX,
+                                    format="DD/MM/YYYY",
                                     key=f"alta_dt_opt_{tabla_activa}_{g}_{col}",
                                 )
                                 valores_nuevos[col] = f_val.isoformat()
@@ -710,38 +787,62 @@ def app_principal():
                             key=f"alta_num_{tabla_activa}_{g}_{col}",
                         )
                         if oblig and num_val == 0:
-                            obligatorios_faltantes.append(col)
+                            _marcar_error(
+                                campos_error_actual,
+                                errores_por_campo_actual,
+                                col,
+                                "Campo numérico obligatorio: ingresá un valor mayor a 0.",
+                            )
                         valores_nuevos[col] = int(num_val)
 
                     else:
+                        kwargs_txt = {}
+                        if max_l and max_l > 0:
+                            kwargs_txt["max_chars"] = max_l
                         txt = st.text_input(
                             label_col,
                             value="",
                             key=f"alta_txt_{tabla_activa}_{g}_{col}",
+                            **kwargs_txt,
                         ).strip()
                         if txt == "":
                             valores_nuevos[col] = None
                             if oblig:
-                                obligatorios_faltantes.append(col)
+                                _marcar_error(
+                                    campos_error_actual,
+                                    errores_por_campo_actual,
+                                    col,
+                                    "Campo obligatorio vacío.",
+                                )
                         else:
                             if "dni" in col.lower():
                                 solo_digitos = "".join(ch for ch in txt if ch.isdigit())
                                 if len(solo_digitos) < 7 or len(solo_digitos) > 9:
-                                    errores_validacion.append(
-                                        f"`{col}` debe tener entre 7 y 9 dígitos numéricos."
+                                    _marcar_error(
+                                        campos_error_actual,
+                                        errores_por_campo_actual,
+                                        col,
+                                        "Debe tener entre 7 y 9 dígitos numéricos.",
                                     )
                             valores_nuevos[col] = txt
 
-                if st.button("💾 Guardar alta", type="primary", key=f"btn_guardar_alta_{tabla_activa}_{g}"):
-                    if obligatorios_faltantes or errores_validacion:
-                        if obligatorios_faltantes:
-                            st.error(
-                                "Faltan completar campos obligatorios: "
-                                + ", ".join(f"`{c}`" for c in obligatorios_faltantes)
+                    if tiene_err:
+                        for msj_prev in errores_previos[col]:
+                            st.markdown(
+                                f"<div style='color:#dc2626;font-size:0.85rem;margin-top:-8px;margin-bottom:8px;'>"
+                                f"🔴 <b>{col}</b>: {msj_prev}</div>",
+                                unsafe_allow_html=True,
                             )
-                        for err in errores_validacion:
-                            st.error(err)
+
+                if st.button("💾 Guardar alta", type="primary", key=f"btn_guardar_alta_{tabla_activa}_{g}"):
+                    if campos_error_actual:
+                        st.session_state["errores_alta_campos"] = errores_por_campo_actual
+                        st.error(
+                            "Revisá los campos marcados en 🔴 rojo antes de guardar: "
+                            + ", ".join(f"`{c}`" for c in errores_por_campo_actual.keys())
+                        )
                         st.info("No se guardó el registro y se conservaron todos los datos que cargaste.")
+                        st.rerun()
                     else:
                         try:
                             ident_pdf = (
@@ -760,24 +861,27 @@ def app_principal():
                                     valores_nuevos[col_pdf] = ruta_pdf
                                     subidos_ok.append(f"`{col_pdf}` → `{ruta_pdf}`")
 
-                            errs_len = _validar_longitudes(valores_nuevos, esquema_col)
-                            if errs_len:
-                                for err_l in errs_len:
-                                    st.error(err_l)
-                                st.info(
-                                    "No se guardó el registro. Ampliá la longitud de esa columna en Supabase "
-                                    "(ej. `ALTER TABLE ... ALTER COLUMN ... TYPE TEXT;`) o acortá el valor."
+                            _validar_longitudes(
+                                valores_nuevos, esquema_col, campos_error_actual, errores_por_campo_actual
+                            )
+                            if campos_error_actual:
+                                st.session_state["errores_alta_campos"] = errores_por_campo_actual
+                                st.error(
+                                    "Hay campos que superan el límite de caracteres (marcados en 🔴 rojo)."
                                 )
+                                st.rerun()
                             else:
                                 insertar_registro(tabla_activa, valores_nuevos)
                                 st.session_state["alta_habilitada"] = False
                                 st.session_state["alta_gen"] += 1
+                                st.session_state["errores_alta_campos"] = {}
                                 msg = f"Registro agregado en `{tabla_activa}`."
                                 if subidos_ok:
                                     msg += " PDFs subidos: " + ", ".join(subidos_ok) + "."
                                 st.success(msg)
                                 st.rerun()
                         except Exception as e:
+                            st.session_state["errores_alta_campos"] = {"_general": [str(e)]}
                             st.error(f"Error al guardar en Supabase: {e}")
                             st.info("Se conservaron los datos ingresados para que puedas corregirlos.")
 
@@ -798,24 +902,26 @@ def app_principal():
                 id_sel = opciones_mod[etiqueta_mod_sel]
                 fila_orig = df_actual[df_actual["id"] == id_sel].iloc[0]
 
+                errores_previos_mod: dict[str, list[str]] = st.session_state.get("errores_mod_campos", {})
+                _aplicar_estilos_error(set(errores_previos_mod.keys()))
+
                 valores_mod = {}
                 archivos_pdf_mod = {}
+                campos_error_mod: set[str] = set()
+                errores_por_campo_mod: dict[str, list[str]] = {}
 
                 for col in campos_editables:
                     oblig = _es_columna_obligatoria(tabla_activa, col, esquema_col)
-                    marca = "* (Obligatorio)" if oblig else "(Opcional)"
                     max_l = esquema_col.get(col, {}).get("max_len")
                     tope_txt = f" [máx. {max_l}]" if max_l else ""
-                    label_col = f"{col}{tope_txt} — {marca}"
+                    tiene_err = col in errores_previos_mod
+
+                    icono_estado = "🚨 ERROR" if tiene_err else ("*" if oblig else "")
+                    tipo_txt = "Obligatorio" if oblig else "Opcional"
+                    label_col = f"{col}{tope_txt} — {icono_estado} ({tipo_txt})".replace("—  (", "— (")
                     actual_val = fila_orig[col]
 
-                    es_fecha = (
-                        "venc" in col.lower()
-                        or "vto" in col.lower()
-                        or "fecha" in col.lower()
-                        or "nac" in col.lower()
-                        or pd.api.types.is_datetime64_any_dtype(df_actual[col])
-                    )
+                    es_fecha = _es_columna_fecha(df_actual, col)
                     opts_bin = _opciones_binarias_para_columna(df_actual, col, oblig, esquema_col)
 
                     if _es_columna_pdf(col):
@@ -823,17 +929,26 @@ def app_principal():
                         if actual_str:
                             st.caption(f"Actual en `{col}`: `{actual_str}`")
                         subido_mod = st.file_uploader(
-                            f"{col}{tope_txt} — (Archivo PDF opcional que podés subir a `{BUCKET_STORAGE}/{carpeta_activa}`)",
+                            f"{col}{tope_txt} — ({tipo_txt} · PDF → `{BUCKET_STORAGE}/{carpeta_activa}`)",
                             type=["pdf"],
                             key=f"mod_pdf_{tabla_activa}_{id_sel}_{col}",
                         )
-                        borrar_pdf = st.checkbox(
-                            f"Borrar referencia en `{col}` (dejar en NULL)",
-                            value=False,
-                            key=f"mod_pdf_del_{tabla_activa}_{id_sel}_{col}",
-                        )
+                        borrar_pdf = False
+                        if not oblig:
+                            borrar_pdf = st.checkbox(
+                                f"Borrar referencia en `{col}` (dejar en NULL)",
+                                value=False,
+                                key=f"mod_pdf_del_{tabla_activa}_{id_sel}_{col}",
+                            )
                         archivos_pdf_mod[col] = (subido_mod, borrar_pdf)
                         valores_mod[col] = None if borrar_pdf else (actual_str or None)
+                        if oblig and subido_mod is None and not valores_mod[col]:
+                            _marcar_error(
+                                campos_error_mod,
+                                errores_por_campo_mod,
+                                col,
+                                "Campo PDF obligatorio.",
+                            )
 
                     elif opts_bin is not None:
                         idx_def = 0
@@ -856,10 +971,11 @@ def app_principal():
                         parsed = _parse_fecha(actual_val)
                         if oblig:
                             f_mod = st.date_input(
-                                f"{col} — * (Obligatorio)",
+                                f"{col} — * (Obligatorio · DD/MM/YYYY)",
                                 value=_fecha_por_defecto(col, actual_val),
                                 min_value=FECHA_MIN,
                                 max_value=FECHA_MAX,
+                                format="DD/MM/YYYY",
                                 key=f"mod_dt_oblig_{tabla_activa}_{id_sel}_{col}",
                             )
                             valores_mod[col] = f_mod.isoformat()
@@ -871,10 +987,11 @@ def app_principal():
                             )
                             if cargar_fecha_mod:
                                 f_mod = st.date_input(
-                                    f"Fecha `{col}`",
+                                    f"Fecha `{col}` (DD/MM/YYYY)",
                                     value=_fecha_por_defecto(col, actual_val),
                                     min_value=FECHA_MIN,
                                     max_value=FECHA_MAX,
+                                    format="DD/MM/YYYY",
                                     key=f"mod_dt_opt_{tabla_activa}_{id_sel}_{col}",
                                 )
                                 valores_mod[col] = f_mod.isoformat()
@@ -892,23 +1009,45 @@ def app_principal():
 
                     else:
                         base_str = "" if pd.isna(actual_val) else str(actual_val)
+                        kwargs_txt_mod = {}
+                        if max_l and max_l > 0:
+                            kwargs_txt_mod["max_chars"] = max_l
+                            if len(base_str) > max_l:
+                                base_str = base_str[:max_l]
                         nuevo_str = st.text_input(
                             label_col,
                             value=base_str,
                             key=f"mod_txt_{tabla_activa}_{id_sel}_{col}",
+                            **kwargs_txt_mod,
                         ).strip()
-                        valores_mod[col] = nuevo_str if nuevo_str != "" else None
+                        if nuevo_str == "":
+                            valores_mod[col] = None
+                            if oblig:
+                                _marcar_error(
+                                    campos_error_mod,
+                                    errores_por_campo_mod,
+                                    col,
+                                    "Campo obligatorio vacío.",
+                                )
+                        else:
+                            valores_mod[col] = nuevo_str
+
+                    if tiene_err:
+                        for msj_prev in errores_previos_mod[col]:
+                            st.markdown(
+                                f"<div style='color:#dc2626;font-size:0.85rem;margin-top:-8px;margin-bottom:8px;'>"
+                                f"🔴 <b>{col}</b>: {msj_prev}</div>",
+                                unsafe_allow_html=True,
+                            )
 
                 if st.button("✏️ Guardar modificación", type="primary", key=f"btn_guardar_mod_{tabla_activa}_{id_sel}"):
-                    faltantes_mod = [
-                        c for c in campos_editables
-                        if _es_columna_obligatoria(tabla_activa, c, esquema_col) and valores_mod.get(c) in (None, "")
-                    ]
-                    if faltantes_mod:
+                    if campos_error_mod:
+                        st.session_state["errores_mod_campos"] = errores_por_campo_mod
                         st.error(
-                            "No podés dejar vacíos los campos obligatorios: "
-                            + ", ".join(f"`{c}`" for c in faltantes_mod)
+                            "Revisá los campos marcados en 🔴 rojo: "
+                            + ", ".join(f"`{c}`" for c in errores_por_campo_mod.keys())
                         )
+                        st.rerun()
                     else:
                         try:
                             ident_pdf = (
@@ -928,12 +1067,16 @@ def app_principal():
                                 elif borrar_pdf:
                                     valores_mod[col_pdf] = None
 
-                            errs_len = _validar_longitudes(valores_mod, esquema_col)
-                            if errs_len:
-                                for err_l in errs_len:
-                                    st.error(err_l)
+                            _validar_longitudes(
+                                valores_mod, esquema_col, campos_error_mod, errores_por_campo_mod
+                            )
+                            if campos_error_mod:
+                                st.session_state["errores_mod_campos"] = errores_por_campo_mod
+                                st.error("Hay campos que superan el límite de caracteres (marcados en 🔴 rojo).")
+                                st.rerun()
                             else:
                                 actualizar_registro(tabla_activa, id_sel, valores_mod)
+                                st.session_state["errores_mod_campos"] = {}
                                 msg = f"Registro actualizado en `{tabla_activa}` ({etiqueta_mod_sel})."
                                 if subidos_ok:
                                     msg += " PDFs subidos: " + ", ".join(subidos_ok) + "."
@@ -1007,12 +1150,12 @@ def app_principal():
                 if a["dias"] < 0:
                     st.error(
                         f"**{a['estado']}** ({abs(a['dias'])} días) — **{a['seccion']}**: "
-                        f"{a['registro']} | `{a['campo']}` → `{a['fecha']}`"
+                        f"{a['registro']} | `{a['campo']}` → `{a['fecha_ar']}`"
                     )
                 else:
                     st.warning(
                         f"**{a['estado']}** (en {a['dias']} días) — **{a['seccion']}**: "
-                        f"{a['registro']} | `{a['campo']}` → `{a['fecha']}`"
+                        f"{a['registro']} | `{a['campo']}` → `{a['fecha_ar']}`"
                     )
 
 
