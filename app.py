@@ -55,7 +55,6 @@ OPCIONES_BINARIAS_POR_COLUMNA = {
     "apto": ["Apto", "No apto"],
     "psico_apto": ["Apto", "No apto"],
     "habilitado": ["Habilitado", "No habilitado"],
-    "activo": ["Activo", "Inactivo"],
 }
 
 
@@ -141,6 +140,52 @@ def leer_tabla(tabla: str) -> pd.DataFrame:
             cur.execute(f'SELECT * FROM "{tabla}" ORDER BY 1 ASC;')
             rows = cur.fetchall()
     return pd.DataFrame(rows)
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def obtener_esquema_columnas(tabla: str) -> dict[str, dict]:
+    """Devuelve {columna: {'max_len': int|None, 'not_null': bool, 'is_bool': bool}} desde PostgreSQL."""
+    with _get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT column_name, data_type, character_maximum_length, is_nullable, column_default
+                FROM information_schema.columns
+                WHERE table_schema = 'public'
+                  AND table_name = %s;
+                """,
+                (tabla,),
+            )
+            rows = cur.fetchall()
+
+    esquema = {}
+    for r in rows:
+        col = r["column_name"]
+        tiene_default_serial = bool(r.get("column_default")) and "nextval(" in str(r.get("column_default"))
+        es_not_null = (str(r.get("is_nullable", "YES")).upper() == "NO") and not tiene_default_serial
+        es_bool = str(r.get("data_type", "")).lower() == "boolean"
+        esquema[col] = {
+            "max_len": int(r["character_maximum_length"]) if r.get("character_maximum_length") is not None else None,
+            "not_null": es_not_null,
+            "is_bool": es_bool,
+        }
+    return esquema
+
+
+def _validar_longitudes(datos: dict, esquema: dict[str, dict]) -> list[str]:
+    errores = []
+    for col, val in datos.items():
+        if val is None or isinstance(val, bool) or col not in esquema:
+            continue
+        max_len = esquema[col].get("max_len")
+        if max_len is None:
+            continue
+        texto = str(val)
+        if len(texto) > max_len:
+            errores.append(
+                f"El campo `{col}` admite máximo **{max_len}** caracteres y tiene **{len(texto)}** (`{texto[:40]}...`)."
+            )
+    return errores
 
 
 def _limpiar_cache_datos():
@@ -252,16 +297,22 @@ def _fecha_por_defecto(col: str, valor_actual=None) -> date:
     return min(max(hoy, FECHA_MIN), FECHA_MAX)
 
 
-def _es_columna_obligatoria(tabla: str, col: str) -> bool:
+def _es_columna_obligatoria(tabla: str, col: str, esquema: dict[str, dict] | None = None) -> bool:
     obligs = {c.lower() for c in CAMPOS_OBLIGATORIOS_POR_TABLA.get(tabla, set())}
-    return col.lower() in obligs
+    if col.lower() in obligs:
+        return True
+    if esquema and col in esquema and esquema[col].get("not_null"):
+        return True
+    return False
 
 
 def _es_columna_pdf(col: str) -> bool:
     return "pdf" in col.lower()
 
 
-def _es_columna_booleana(df: pd.DataFrame, col: str) -> bool:
+def _es_columna_booleana(df: pd.DataFrame, col: str, esquema: dict[str, dict] | None = None) -> bool:
+    if esquema and col in esquema and esquema[col].get("is_bool"):
+        return True
     if col not in df.columns:
         return False
     if pd.api.types.is_bool_dtype(df[col]):
@@ -272,7 +323,18 @@ def _es_columna_booleana(df: pd.DataFrame, col: str) -> bool:
     return False
 
 
-def _opciones_binarias_para_columna(df: pd.DataFrame, col: str, obligatorio: bool) -> list | None:
+def _opciones_binarias_para_columna(
+    df: pd.DataFrame,
+    col: str,
+    obligatorio: bool,
+    esquema: dict[str, dict] | None = None,
+) -> list | None:
+    if _es_columna_booleana(df, col, esquema):
+        opts = [True, False]
+        if not obligatorio:
+            return ["— Sin definir —", True, False]
+        return opts
+
     c_low = col.lower()
     if c_low in OPCIONES_BINARIAS_POR_COLUMNA:
         opts = list(OPCIONES_BINARIAS_POR_COLUMNA[c_low])
@@ -284,12 +346,6 @@ def _opciones_binarias_para_columna(df: pd.DataFrame, col: str, obligatorio: boo
         opts = ["Apto", "No apto"]
         if not obligatorio:
             opts.insert(0, "— Sin definir —")
-        return opts
-
-    if _es_columna_booleana(df, col):
-        opts = [True, False]
-        if not obligatorio:
-            return ["— Sin definir —", True, False]
         return opts
 
     return None
@@ -504,6 +560,11 @@ def app_principal():
         df_actual = df_conductores if tabla_activa == "conductores" else df_unidades
         carpeta_activa = CARPETA_STORAGE_POR_TABLA[tabla_activa]
 
+        try:
+            esquema_col = obtener_esquema_columnas(tabla_activa)
+        except Exception:
+            esquema_col = {}
+
         # 3. Tabla de la sección con edición directa
         st.markdown(f"#### 📋 Base de datos — {seccion_activa}")
         st.caption("Podés editar campos directamente en la tabla y guardar los cambios.")
@@ -575,9 +636,11 @@ def app_principal():
                 errores_validacion = []
 
                 for col in campos_editables:
-                    oblig = _es_columna_obligatoria(tabla_activa, col)
+                    oblig = _es_columna_obligatoria(tabla_activa, col, esquema_col)
                     marca = "🔴 * (Obligatorio)" if oblig else "⚪ (Opcional)"
-                    label_col = f"{col} — {marca}"
+                    max_l = esquema_col.get(col, {}).get("max_len")
+                    tope_txt = f" [máx. {max_l}]" if max_l else ""
+                    label_col = f"{col}{tope_txt} — {marca}"
 
                     es_fecha = (
                         "venc" in col.lower()
@@ -586,11 +649,11 @@ def app_principal():
                         or "nac" in col.lower()
                         or pd.api.types.is_datetime64_any_dtype(df_actual[col])
                     )
-                    opts_bin = _opciones_binarias_para_columna(df_actual, col, oblig)
+                    opts_bin = _opciones_binarias_para_columna(df_actual, col, oblig, esquema_col)
 
                     if _es_columna_pdf(col):
                         subido = st.file_uploader(
-                            f"{col} — ⚪ (Archivo PDF opcional que podés subir a `{BUCKET_STORAGE}/{carpeta_activa}`)",
+                            f"{col}{tope_txt} — ⚪ (Archivo PDF opcional que podés subir a `{BUCKET_STORAGE}/{carpeta_activa}`)",
                             type=["pdf"],
                             key=f"alta_pdf_{tabla_activa}_{g}_{col}",
                         )
@@ -623,7 +686,7 @@ def app_principal():
                             valores_nuevos[col] = f_val.isoformat()
                         else:
                             cargar_fecha = st.checkbox(
-                                f"Cargar fecha en `{col}` (Opcional — si no se marca queda en NULL)",
+                                f"Cargar fecha en `{col}` (Opcional — sin marcar queda en NULL)",
                                 value=False,
                                 key=f"alta_chk_opt_{tabla_activa}_{g}_{col}",
                             )
@@ -697,14 +760,23 @@ def app_principal():
                                     valores_nuevos[col_pdf] = ruta_pdf
                                     subidos_ok.append(f"`{col_pdf}` → `{ruta_pdf}`")
 
-                            insertar_registro(tabla_activa, valores_nuevos)
-                            st.session_state["alta_habilitada"] = False
-                            st.session_state["alta_gen"] += 1
-                            msg = f"Registro agregado en `{tabla_activa}`."
-                            if subidos_ok:
-                                msg += " PDFs subidos: " + ", ".join(subidos_ok) + "."
-                            st.success(msg)
-                            st.rerun()
+                            errs_len = _validar_longitudes(valores_nuevos, esquema_col)
+                            if errs_len:
+                                for err_l in errs_len:
+                                    st.error(err_l)
+                                st.info(
+                                    "No se guardó el registro. Ampliá la longitud de esa columna en Supabase "
+                                    "(ej. `ALTER TABLE ... ALTER COLUMN ... TYPE TEXT;`) o acortá el valor."
+                                )
+                            else:
+                                insertar_registro(tabla_activa, valores_nuevos)
+                                st.session_state["alta_habilitada"] = False
+                                st.session_state["alta_gen"] += 1
+                                msg = f"Registro agregado en `{tabla_activa}`."
+                                if subidos_ok:
+                                    msg += " PDFs subidos: " + ", ".join(subidos_ok) + "."
+                                st.success(msg)
+                                st.rerun()
                         except Exception as e:
                             st.error(f"Error al guardar en Supabase: {e}")
                             st.info("Se conservaron los datos ingresados para que puedas corregirlos.")
@@ -730,9 +802,11 @@ def app_principal():
                 archivos_pdf_mod = {}
 
                 for col in campos_editables:
-                    oblig = _es_columna_obligatoria(tabla_activa, col)
+                    oblig = _es_columna_obligatoria(tabla_activa, col, esquema_col)
                     marca = "* (Obligatorio)" if oblig else "(Opcional)"
-                    label_col = f"{col} — {marca}"
+                    max_l = esquema_col.get(col, {}).get("max_len")
+                    tope_txt = f" [máx. {max_l}]" if max_l else ""
+                    label_col = f"{col}{tope_txt} — {marca}"
                     actual_val = fila_orig[col]
 
                     es_fecha = (
@@ -742,14 +816,14 @@ def app_principal():
                         or "nac" in col.lower()
                         or pd.api.types.is_datetime64_any_dtype(df_actual[col])
                     )
-                    opts_bin = _opciones_binarias_para_columna(df_actual, col, oblig)
+                    opts_bin = _opciones_binarias_para_columna(df_actual, col, oblig, esquema_col)
 
                     if _es_columna_pdf(col):
                         actual_str = "" if pd.isna(actual_val) else str(actual_val).strip()
                         if actual_str:
                             st.caption(f"Actual en `{col}`: `{actual_str}`")
                         subido_mod = st.file_uploader(
-                            f"{col} — (Archivo PDF opcional que podés subir a `{BUCKET_STORAGE}/{carpeta_activa}`)",
+                            f"{col}{tope_txt} — (Archivo PDF opcional que podés subir a `{BUCKET_STORAGE}/{carpeta_activa}`)",
                             type=["pdf"],
                             key=f"mod_pdf_{tabla_activa}_{id_sel}_{col}",
                         )
@@ -828,7 +902,7 @@ def app_principal():
                 if st.button("✏️ Guardar modificación", type="primary", key=f"btn_guardar_mod_{tabla_activa}_{id_sel}"):
                     faltantes_mod = [
                         c for c in campos_editables
-                        if _es_columna_obligatoria(tabla_activa, c) and valores_mod.get(c) in (None, "")
+                        if _es_columna_obligatoria(tabla_activa, c, esquema_col) and valores_mod.get(c) in (None, "")
                     ]
                     if faltantes_mod:
                         st.error(
@@ -854,12 +928,17 @@ def app_principal():
                                 elif borrar_pdf:
                                     valores_mod[col_pdf] = None
 
-                            actualizar_registro(tabla_activa, id_sel, valores_mod)
-                            msg = f"Registro actualizado en `{tabla_activa}` ({etiqueta_mod_sel})."
-                            if subidos_ok:
-                                msg += " PDFs subidos: " + ", ".join(subidos_ok) + "."
-                            st.success(msg)
-                            st.rerun()
+                            errs_len = _validar_longitudes(valores_mod, esquema_col)
+                            if errs_len:
+                                for err_l in errs_len:
+                                    st.error(err_l)
+                            else:
+                                actualizar_registro(tabla_activa, id_sel, valores_mod)
+                                msg = f"Registro actualizado en `{tabla_activa}` ({etiqueta_mod_sel})."
+                                if subidos_ok:
+                                    msg += " PDFs subidos: " + ", ".join(subidos_ok) + "."
+                                st.success(msg)
+                                st.rerun()
                         except Exception as e:
                             st.error(f"Error al modificar: {e}")
 
