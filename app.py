@@ -29,6 +29,11 @@ COLUMNAS_ALERTA_POR_TABLA = {
     },
 }
 
+CAMPOS_RESUMEN_POR_TABLA = {
+    "conductores": ["nombre", "apellido", "dni"],
+    "unidades": ["dominio", "patente", "marca", "modelo", "anio", "año"],
+}
+
 
 # ---------------- CONEXIÓN Y CONSULTAS A SUPABASE ----------------
 
@@ -132,7 +137,7 @@ def guardar_cambios_grilla(tabla: str, original_df: pd.DataFrame, edited_df: pd.
     return cambios
 
 
-# ---------------- ALERTAS ----------------
+# ---------------- HELPERS DE FORMATO Y ALERTAS ----------------
 
 def _parse_fecha(val):
     if val is None or pd.isna(val) or val == "":
@@ -145,6 +150,28 @@ def _parse_fecha(val):
         return pd.to_datetime(val).date()
     except Exception:
         return None
+
+
+def _etiqueta_registro(tabla: str, row: pd.Series) -> str:
+    rid = row.get("id", "?")
+    candidatos = CAMPOS_RESUMEN_POR_TABLA.get(tabla, [])
+    partes = [f"ID {rid}"]
+
+    # Buscar columnas coincidiendo sin distinguir mayúsculas
+    cols_map = {c.lower(): c for c in row.index}
+    vistos_valores = set()
+
+    for cand in candidatos:
+        col_real = cols_map.get(cand.lower())
+        if col_real and pd.notna(row[col_real]) and str(row[col_real]).strip() != "":
+            val_str = str(row[col_real]).strip()
+            # Evitar duplicar si existe dominio y patente con el mismo valor
+            clave_dedup = f"{cand.lower().replace('patente', 'dominio')}:{val_str.lower()}"
+            if clave_dedup not in vistos_valores:
+                vistos_valores.add(clave_dedup)
+                partes.append(f"{col_real}: {val_str}")
+
+    return " | ".join(partes)
 
 
 def construir_alertas(df_cond: pd.DataFrame, df_unid: pd.DataFrame, dias_aviso: int = 30) -> list[dict]:
@@ -234,6 +261,8 @@ def app_principal():
 
     st.session_state.setdefault("alertas_ocultas_sesion", set())
     st.session_state.setdefault("confirmar_apagar_individual", False)
+    st.session_state.setdefault("alta_habilitada", False)
+    st.session_state.setdefault("baja_paso_2", None)
 
     # Barra superior compacta
     c_top1, c_top2 = st.columns([4, 1])
@@ -367,45 +396,91 @@ def app_principal():
             label_visibility="collapsed",
         )
 
+        if accion != "Alta":
+            st.session_state["alta_habilitada"] = False
+        if accion != "Baja":
+            st.session_state["baja_paso_2"] = None
+
         campos_editables = [c for c in df_actual.columns if c != "id"]
 
+        # --- ALTA: solo abre al apretar el botón Alta ---
         if accion == "Alta":
-            with st.form(f"form_alta_{tabla_activa}", clear_on_submit=True):
-                valores_nuevos = {}
-                for col in campos_editables:
-                    es_fecha = (
-                        "venc" in col.lower()
-                        or "vto" in col.lower()
-                        or "fecha" in col.lower()
-                        or pd.api.types.is_datetime64_any_dtype(df_actual[col])
-                    )
-                    if es_fecha:
-                        usar_fecha = st.checkbox(f"Cargar fecha en `{col}`", value=False, key=f"chk_{tabla_activa}_{col}")
-                        f_val = st.date_input(f"Valor `{col}`", value=date.today(), key=f"dt_{tabla_activa}_{col}")
-                        valores_nuevos[col] = f_val.isoformat() if usar_fecha else None
-                    elif pd.api.types.is_integer_dtype(df_actual[col]):
-                        valores_nuevos[col] = st.number_input(col, step=1, value=0, key=f"num_{tabla_activa}_{col}")
-                    else:
-                        txt = st.text_input(col, value="", key=f"txt_{tabla_activa}_{col}").strip()
-                        valores_nuevos[col] = txt if txt != "" else None
-
-                if st.form_submit_button("➕ Dar de alta", type="primary"):
-                    try:
-                        insertar_registro(tabla_activa, valores_nuevos)
-                        st.success(f"Registro agregado en `{tabla_activa}`.")
+            if not st.session_state["alta_habilitada"]:
+                if st.button("➕ Alta", type="primary", key=f"btn_abrir_alta_{tabla_activa}"):
+                    st.session_state["alta_habilitada"] = True
+                    st.rerun()
+            else:
+                c_al_top1, c_al_top2 = st.columns([3, 1])
+                with c_al_top1:
+                    st.caption(f"Cargando nuevo registro en **{seccion_activa}** (`{tabla_activa}`):")
+                with c_al_top2:
+                    if st.button("Cerrar", key=f"btn_cerrar_alta_{tabla_activa}", use_container_width=True):
+                        st.session_state["alta_habilitada"] = False
                         st.rerun()
-                    except Exception as e:
-                        st.error(f"Error al dar de alta: {e}")
 
+                with st.form(f"form_alta_{tabla_activa}", clear_on_submit=True):
+                    valores_nuevos = {}
+                    for col in campos_editables:
+                        es_fecha = (
+                            "venc" in col.lower()
+                            or "vto" in col.lower()
+                            or "fecha" in col.lower()
+                            or pd.api.types.is_datetime64_any_dtype(df_actual[col])
+                        )
+                        if es_fecha:
+                            usar_fecha = st.checkbox(
+                                f"Cargar fecha en `{col}`",
+                                value=False,
+                                key=f"chk_{tabla_activa}_{col}",
+                            )
+                            f_val = st.date_input(
+                                f"Valor `{col}`",
+                                value=date.today(),
+                                key=f"dt_{tabla_activa}_{col}",
+                            )
+                            valores_nuevos[col] = f_val.isoformat() if usar_fecha else None
+                        elif pd.api.types.is_integer_dtype(df_actual[col]):
+                            valores_nuevos[col] = st.number_input(
+                                col,
+                                step=1,
+                                value=0,
+                                key=f"num_{tabla_activa}_{col}",
+                            )
+                        else:
+                            txt = st.text_input(
+                                col,
+                                value="",
+                                key=f"txt_{tabla_activa}_{col}",
+                            ).strip()
+                            valores_nuevos[col] = txt if txt != "" else None
+
+                    if st.form_submit_button("💾 Guardar alta", type="primary"):
+                        try:
+                            insertar_registro(tabla_activa, valores_nuevos)
+                            st.session_state["alta_habilitada"] = False
+                            st.success(f"Registro agregado en `{tabla_activa}`.")
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"Error al dar de alta: {e}")
+
+        # --- MODIFICACIÓN: selector con datos clave + carga real del registro elegido ---
         elif accion == "Modificación":
             if df_actual.empty or "id" not in df_actual.columns:
                 st.info("No hay registros disponibles para modificar.")
             else:
-                ids_disp = df_actual["id"].tolist()
-                id_sel = st.selectbox("Seleccioná el ID a modificar", options=ids_disp, key=f"mod_id_{tabla_activa}")
+                opciones_mod = {
+                    _etiqueta_registro(tabla_activa, r): r["id"]
+                    for _, r in df_actual.iterrows()
+                }
+                etiqueta_mod_sel = st.selectbox(
+                    "Seleccioná el registro a modificar",
+                    options=list(opciones_mod.keys()),
+                    key=f"mod_sel_{tabla_activa}",
+                )
+                id_sel = opciones_mod[etiqueta_mod_sel]
                 fila_orig = df_actual[df_actual["id"] == id_sel].iloc[0]
 
-                with st.form(f"form_mod_{tabla_activa}"):
+                with st.form(f"form_mod_{tabla_activa}_{id_sel}"):
                     valores_mod = {}
                     for col in campos_editables:
                         actual_val = fila_orig[col]
@@ -420,44 +495,93 @@ def app_principal():
                             mantener_null = st.checkbox(
                                 f"Dejar `{col}` en NULL",
                                 value=(parsed is None),
-                                key=f"mod_null_{tabla_activa}_{col}",
+                                key=f"mod_null_{tabla_activa}_{id_sel}_{col}",
                             )
                             f_mod = st.date_input(
                                 f"Fecha `{col}`",
                                 value=parsed or date.today(),
-                                key=f"mod_dt_{tabla_activa}_{col}",
+                                key=f"mod_dt_{tabla_activa}_{id_sel}_{col}",
                             )
                             valores_mod[col] = None if mantener_null else f_mod.isoformat()
                         elif pd.api.types.is_integer_dtype(df_actual[col]):
                             base_int = 0 if pd.isna(actual_val) else int(actual_val)
-                            valores_mod[col] = st.number_input(col, step=1, value=base_int, key=f"mod_num_{tabla_activa}_{col}")
+                            valores_mod[col] = st.number_input(
+                                col,
+                                step=1,
+                                value=base_int,
+                                key=f"mod_num_{tabla_activa}_{id_sel}_{col}",
+                            )
                         else:
                             base_str = "" if pd.isna(actual_val) else str(actual_val)
-                            nuevo_str = st.text_input(col, value=base_str, key=f"mod_txt_{tabla_activa}_{col}").strip()
+                            nuevo_str = st.text_input(
+                                col,
+                                value=base_str,
+                                key=f"mod_txt_{tabla_activa}_{id_sel}_{col}",
+                            ).strip()
                             valores_mod[col] = nuevo_str if nuevo_str != "" else None
 
                     if st.form_submit_button("✏️ Guardar modificación", type="primary"):
                         try:
                             actualizar_registro(tabla_activa, id_sel, valores_mod)
-                            st.success(f"Registro `id={id_sel}` actualizado en `{tabla_activa}`.")
+                            st.success(f"Registro actualizado en `{tabla_activa}` ({etiqueta_mod_sel}).")
                             st.rerun()
                         except Exception as e:
                             st.error(f"Error al modificar: {e}")
 
+        # --- BAJA: muestra datos clave + alerta + doble confirmación ---
         elif accion == "Baja":
             if df_actual.empty or "id" not in df_actual.columns:
                 st.info("No hay registros disponibles para dar de baja.")
             else:
-                ids_baja = df_actual["id"].tolist()
-                id_baja = st.selectbox("Seleccioná el ID a dar de baja", options=ids_baja, key=f"baja_id_{tabla_activa}")
-                st.warning(f"Vas a eliminar permanentemente el registro `id = {id_baja}` de `{tabla_activa}`.")
-                if st.button("🗑️ Confirmar baja", type="primary", key=f"btn_conf_baja_{tabla_activa}"):
-                    try:
-                        eliminar_registro(tabla_activa, id_baja)
-                        st.success(f"Registro `id={id_baja}` eliminado de `{tabla_activa}`.")
+                opciones_baja = {
+                    _etiqueta_registro(tabla_activa, r): r["id"]
+                    for _, r in df_actual.iterrows()
+                }
+                etiqueta_baja_sel = st.selectbox(
+                    "Seleccioná el registro a dar de baja",
+                    options=list(opciones_baja.keys()),
+                    key=f"baja_sel_{tabla_activa}",
+                )
+                id_baja = opciones_baja[etiqueta_baja_sel]
+
+                if st.session_state["baja_paso_2"] != (tabla_activa, id_baja):
+                    st.session_state["baja_paso_2"] = None
+
+                st.warning(
+                    f"**Atención:** vas a dar de baja el registro de **`{tabla_activa}`**:\n\n"
+                    f"**{etiqueta_baja_sel}**"
+                )
+
+                if st.session_state["baja_paso_2"] is None:
+                    if st.button("🗑️ Solicitar baja", type="primary", key=f"btn_baja_1_{tabla_activa}_{id_baja}"):
+                        st.session_state["baja_paso_2"] = (tabla_activa, id_baja)
                         st.rerun()
-                    except Exception as e:
-                        st.error(f"Error al dar de baja: {e}")
+                else:
+                    st.error(
+                        f"¿Estás seguro que deseás **eliminar definitivamente** este registro?\n\n"
+                        f"**{etiqueta_baja_sel}**"
+                    )
+                    cb1, cb2 = st.columns(2)
+                    with cb1:
+                        if st.button(
+                            "✅ Sí, estoy seguro: eliminar",
+                            type="primary",
+                            key=f"btn_baja_2_ok_{tabla_activa}_{id_baja}",
+                        ):
+                            try:
+                                eliminar_registro(tabla_activa, id_baja)
+                                st.session_state["baja_paso_2"] = None
+                                st.success(f"Registro eliminado de `{tabla_activa}` ({etiqueta_baja_sel}).")
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"Error al dar de baja: {e}")
+                    with cb2:
+                        if st.button(
+                            "Cancelar",
+                            key=f"btn_baja_2_cancel_{tabla_activa}_{id_baja}",
+                        ):
+                            st.session_state["baja_paso_2"] = None
+                            st.rerun()
 
     # ==================== COLUMNA DERECHA (ALERTAS) ====================
     with col_der:
